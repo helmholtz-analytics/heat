@@ -822,7 +822,7 @@ def heat_type_of(
     except TypeError:
         pass
 
-    raise TypeError(f"data type of {obj} is not understood")
+    raise TypeError(f"data type of type {type(obj)} is not understood")
 
 
 def can_cast(
