@@ -356,6 +356,8 @@ if _AVAILABLE:
         dataset: str,
         dtype: Optional[Type[datatype]] = None,
         sorting_func: Callable[[list[Path]], list[Path]] | None = None,
+        device: Optional[str | Device] = None,
+        comm: Optional[Communication] = None,
     ) -> DNDarray:
         """
         Loads all ``.h5`` and ``.hdf5`` files in a directory into one DNDarray.
@@ -363,7 +365,6 @@ if _AVAILABLE:
         The arrays from the different files are concatenated along axis 0, which is also the
         split axis of the result, so all files must agree on every other axis. The files are
         concatenated in the order given by ``sorting_func``, or in sorted order by default.
-        There is no ``comm`` or ``device`` argument; the result uses the global defaults.
 
         Parameters
         ----------
@@ -376,6 +377,10 @@ if _AVAILABLE:
             all files is used.
         sorting_func : Callable[[list[Path]], list[Path]], optional
             Orders the files before they are concatenated. Defaults to :func:`sorted`.
+        device : str or Device, optional
+            The device id on which to place the data, defaults to globally set default device.
+        comm : Communication, optional
+            The communication to use for the data distribution, defaults to global default.
 
         Returns
         -------
@@ -417,6 +422,8 @@ if _AVAILABLE:
             raise TypeError(f"sorting_func must be None or Callable, not {type(sorting_func)}")
         if not Path(folder).is_dir():
             raise ValueError("Path must be a Folder")
+        device = devices.sanitize_device(device)
+        comm = sanitize_comm(comm)
 
         files: list[Path] = list(
             filter(lambda x: x.suffix == ".h5" or x.suffix == ".hdf5", Path(folder).iterdir())
@@ -426,17 +433,19 @@ if _AVAILABLE:
         if len(files) == 0:
             raise ValueError("No files inside the directory.")
 
-        h5_files = [h5py.File(x) for x in files]
-        shapes: list[tuple[int, ...]] = [x[dataset].shape for x in h5_files]
-        dtypes: list[np.dtype] = [x[dataset].dtype for x in h5_files]
-        bytes: list[int] = [x[dataset].dtype.itemsize for x in h5_files]
+        shapes: list[tuple[int, ...]] = []
+        dtypes: list[np.dtype] = []
+        for file in files:
+            with h5py.File(file, "r") as handle:
+                shapes.append(handle[dataset].shape)
+                dtypes.append(handle[dataset].dtype)
 
         if len(set(len(x) for x in shapes)) != 1:
             raise ValueError("Amount of dimensions of all hdf5 files must be the same")
 
         if dtype is None:
             warnings.warn("No explicit dtype given, will use biggest dtype across all files")
-            dtype = types.canonical_heat_type(dtypes[np.argmax(bytes)])
+            dtype = types.canonical_heat_type(dtypes[np.argmax([x.itemsize for x in dtypes])])
 
         shapes_arr = np.array(shapes, dtype=int)
         gshape_arr = np.zeros(shapes_arr.shape[1], dtype=int)
@@ -467,12 +476,12 @@ if _AVAILABLE:
                     files.append(i)
             return files
 
-        _, _, slices = MPI_WORLD.chunk(gshape, split=0)
+        _, _, slices = comm.chunk(gshape, split=0)
         local_slice: slice = slices[0]  # global row slice of local rank
 
         local_h5_file_ids: list[int] = find_file_ids_for_range(local_slice)
 
-        data: DNDarray = factories.empty(gshape, dtype=dtype, split=0)
+        data: DNDarray = factories.empty(gshape, dtype=dtype, split=0, device=device, comm=comm)
 
         n = 0
         start_h5_index = local_slice.start - shapes_arr[: local_h5_file_ids[0], 0].sum()
@@ -482,14 +491,14 @@ if _AVAILABLE:
                 start_index = start_h5_index
             else:
                 start_index = 0
-            h5_file = h5_files[idx]
             rows = shapes[idx][0] - start_index
 
             diff = n + rows - min(n + rows, max_n)  # amount of overshoot
 
-            data.larray[n : (n + rows - diff)] = torch.from_numpy(
-                h5_file[dataset][start_index : (start_index + rows - diff)]
-            )
+            with h5py.File(files[idx], "r") as handle:
+                data.larray[n : (n + rows - diff)] = torch.from_numpy(
+                    handle[dataset][start_index : (start_index + rows - diff)]
+                )
             n += rows - diff
         return data
 

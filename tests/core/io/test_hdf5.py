@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Iterable
+from unittest import mock
 
 import numpy as np
 import torch
@@ -217,6 +218,54 @@ class TestHDF5(IOTestCase):
         dndarray_np = dndarray.numpy()
         original_data_np = original_data.numpy()
         self.assertTrue((dndarray_np == original_data_np).all())
+
+    def _write_multiple_hdf5(self, data: np.ndarray, sections: list[int]) -> None:
+        comm = ht.MPI_WORLD
+        folder = Path(self.HDF5_MULTIPLE_FOLDER)
+        if comm.rank == 0:
+            folder.mkdir(exist_ok=True)
+            for n, chunk in enumerate(np.split(data, sections)):
+                with h5py.File(folder / f"data_{n}.h5", "w") as handle:
+                    handle[self.HDF5_MULTIPLE_DATASET] = chunk
+        comm.Barrier()
+
+    def test_load_multiple_hdf5_comm_device(self):
+        data = np.arange(30, dtype=np.float32).reshape(10, 3)
+        self._write_multiple_hdf5(data, [4, 7])
+
+        comm = ht.communication.MPI_SELF
+        loaded = ht.io.load_multiple_hdf5(
+            Path(self.HDF5_MULTIPLE_FOLDER),
+            self.HDF5_MULTIPLE_DATASET,
+            dtype=ht.float32,
+            device=self.device,
+            comm=comm,
+        )
+        self.assertIs(loaded.comm, comm)
+        self.assertEqual(loaded.device, self.device)
+        # a single-process communicator holds the whole array on every rank
+        self.assertEqual(loaded.lshape, data.shape)
+        np.testing.assert_array_equal(loaded.numpy(), data)
+
+    def test_load_multiple_hdf5_closes_files(self):
+        data = np.arange(30, dtype=np.float32).reshape(10, 3)
+        self._write_multiple_hdf5(data, [4, 7])
+
+        # keep a reference to every handle so that garbage collection cannot close them
+        h5py_file = h5py.File
+        opened = []
+
+        def record(*args, **kwargs):
+            handle = h5py_file(*args, **kwargs)
+            opened.append(handle)
+            return handle
+
+        with mock.patch.object(h5py, "File", side_effect=record):
+            ht.io.load_multiple_hdf5(
+                self.HDF5_MULTIPLE_FOLDER, self.HDF5_MULTIPLE_DATASET, dtype=ht.float32
+            )
+        self.assertTrue(opened)
+        self.assertFalse(any(opened), "load_multiple_hdf5 left HDF5 files open")
 
     @unittest.skipIf(not ht.io.supports("hdf5"), reason="Requires HDF5")
     def test_load_multiple_hdf5_exceptions(self):
