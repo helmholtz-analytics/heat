@@ -200,6 +200,16 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
         :func:`heat.linalg.lanczos`
         :func:`heat.linalg.reigh`
         """
+        effective_n_components = n_components if n_components is not None else self.n_clusters
+        if effective_n_components is not None:
+            if effective_n_components < 1:
+                raise ValueError(f"n_components must be at least 1, got {effective_n_components}.")
+            n_required = (effective_n_components + 1) if drop_first else effective_n_components
+            if n_required > x.shape[0]:
+                raise ValueError(
+                    f"Requested {n_required} eigenvectors (n_components={effective_n_components}, "
+                    f"drop_first={drop_first}), which exceeds the number of samples ({x.shape[0]})."
+                )
         if return_affinity:
             L, dd, affinity_matrix = self._laplacian.construct(
                 x, return_diag=True, return_affinity=True
@@ -219,12 +229,11 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
                     if n_components is not None
                     else 0
                 )
-                n_eigenvalues = min(L.shape[0], max(self.reigh_rank, n_required))
+                n_eigenvalues = max(min(self.reigh_rank, L.shape[0]), n_required)
             else:
                 if n_components is None:
                     n_components = self.n_clusters
                 n_eigenvalues = (n_components + 1) if drop_first else n_components
-
             # Shift L_sym (spectrum in [0, 2]) to 2I - L_sym in-place so reigh computes
             # the smallest eigenvalues of L_sym first without allocating a copy of L
             L *= -1.0
@@ -381,7 +390,7 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
         Parameters
         ----------
         x : DNDarray
-            New data to predict. Shape = (n_samples, n_features)
+            New data to predict. Shape = (n_samples, n_features). Not supported when ``affinity='precomputed'``.
 
         Warning
         -------
@@ -389,8 +398,12 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
 
         """
         # input sanitation
+        if self.affinity == "precomputed":
+            raise NotImplementedError("predict is not supported when affinity='precomputed'.")
         if not isinstance(x, DNDarray):
             raise ValueError(f"input needs to be a ht.DNDarray, but was {type(x)}")
+        if x.ndim != 2:
+            raise ValueError(f"Expected 2D array, got {x.ndim}D array instead.")
         if x.is_distributed() and x.split != 0:
             raise NotImplementedError(f"Distribution along axis {x.split} is not supported yet.")
 
