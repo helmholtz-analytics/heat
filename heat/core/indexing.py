@@ -10,6 +10,7 @@ from . import factories
 from .sanitation import sanitize_in
 from . import types
 from . import manipulations
+from . import _operations
 
 __all__ = ["nonzero", "where"]
 
@@ -195,12 +196,13 @@ def where(
             raise NotImplementedError("binary op not implemented for different split axes")
 
     if isinstance(x, (DNDarray, int, float)) and isinstance(y, (DNDarray, int, float)):
-        # Simple elementwise selection using arithmetic:
-        # cond == 0 -> take y, cond == 1 -> take x
-        for var in [x, y]:
-            if isinstance(var, int):
-                var = float(var)
-        return cond.dtype(cond == 0) * y + cond * x
+        # Elementwise selection: cond != 0 -> take x, cond == 0 -> take y.
+        # Each branch is selected with torch.where, not multiplied by the condition:
+        # 0 * nan and 0 * inf are nan, so a nan or inf in the branch that is not
+        # selected would otherwise leak into the result.
+        x_part = _operations.__binary_op(_select_where_true, cond, x)
+        y_part = _operations.__binary_op(_select_where_false, cond, y)
+        return x_part + y_part
 
     # where(cond) "indices only" branch
     elif x is None and y is None:  # delegate to nonzero(cond)
@@ -211,3 +213,13 @@ def where(
             "either both or neither x and y must be given and both must be "
             f"DNDarrays or numerical scalars (got {type(x)}, {type(y)})"
         )
+
+
+def _select_where_true(cond: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """Return ``values`` where ``cond`` is non-zero and 0 elsewhere, without arithmetic on ``values``."""
+    return torch.where(cond != 0, values, torch.zeros((), dtype=values.dtype, device=values.device))
+
+
+def _select_where_false(cond: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """Return ``values`` where ``cond`` is zero and 0 elsewhere, without arithmetic on ``values``."""
+    return torch.where(cond == 0, values, torch.zeros((), dtype=values.dtype, device=values.device))
