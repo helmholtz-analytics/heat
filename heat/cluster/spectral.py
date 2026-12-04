@@ -125,7 +125,7 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
             )
         elif affinity == "precomputed":
             self._laplacian = ht.graph.Laplacian(
-                lambda x: x,
+                lambda x: x.copy(),
                 definition="norm_sym",
                 mode=laplacian,
                 threshold_key=boundary,

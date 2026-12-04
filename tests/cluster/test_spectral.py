@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import patch
 
 import heat as ht
 import torch
@@ -255,3 +256,55 @@ class TestSpectral(TestCase):
         L_simple, S_simple = lap_simple.construct(aff_ht, return_diag=False, return_affinity=True)
         self.assertEqual(L_simple.shape, (4, 4))
         self.assertTrue(ht.allclose(S, S_simple))
+
+    def test_precomputed_affinity_preserves_input(self):
+        if self.is_mps:
+            return
+
+        aff_torch = torch.tensor(
+            [
+                [1.0, 0.9, 0.1, 0.1],
+                [0.9, 1.0, 0.1, 0.1],
+                [0.1, 0.1, 1.0, 0.9],
+                [0.1, 0.1, 0.9, 1.0],
+            ],
+            dtype=torch.float64,
+        )
+        aff_ht = ht.array(aff_torch, split=0)
+        aff_orig = aff_ht.copy()
+
+        # Normal fit clears affinity_matrix_ diagonal without mutating caller input
+        spectral = ht.cluster.SpectralClustering(
+            n_clusters=2,
+            affinity="precomputed",
+            eigen_solver="randomized",
+            reigh_rank=4,
+            random_state=0,
+        )
+        spectral.fit(aff_ht)
+        self.assertTrue(ht.allclose(aff_ht, aff_orig))
+        self.assertEqual(ht.sum(ht.abs(ht.diag(spectral.affinity_matrix_))).item(), 0.0)
+
+        # Failed randomized decomposition still leaves caller input intact
+        spectral_fail_rand = ht.cluster.SpectralClustering(
+            n_clusters=2,
+            affinity="precomputed",
+            eigen_solver="randomized",
+            reigh_rank=4,
+        )
+        with patch("heat.cluster.spectral.reigh", side_effect=RuntimeError("reigh failed")):
+            with self.assertRaises(RuntimeError):
+                spectral_fail_rand.fit(aff_ht)
+        self.assertTrue(ht.allclose(aff_ht, aff_orig))
+
+        # Failed lanczos decomposition also leaves caller input intact
+        spectral_fail_lanczos = ht.cluster.SpectralClustering(
+            n_clusters=2,
+            affinity="precomputed",
+            eigen_solver="lanczos",
+            lanczos_n_iter=4,
+        )
+        with patch("heat.lanczos", side_effect=RuntimeError("lanczos failed")):
+            with self.assertRaises(RuntimeError):
+                spectral_fail_lanczos.fit(aff_ht)
+        self.assertTrue(ht.allclose(aff_ht, aff_orig))
