@@ -210,6 +210,11 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
                     f"Requested {n_required} eigenvectors (n_components={effective_n_components}, "
                     f"drop_first={drop_first}), which exceeds the number of samples ({x.shape[0]})."
                 )
+            if eigen_solver == "lanczos" and n_required > self.lanczos_n_iter:
+                raise ValueError(
+                    f"Requested {n_required} eigenvectors (n_components={effective_n_components}, "
+                    f"drop_first={drop_first}), which exceeds lanczos_n_iter ({self.lanczos_n_iter})."
+                )
         if return_affinity:
             L, dd, affinity_matrix = self._laplacian.construct(
                 x, return_diag=True, return_affinity=True
