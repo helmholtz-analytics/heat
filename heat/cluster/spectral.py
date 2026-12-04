@@ -213,14 +213,12 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
         # Eigenvalue and -vector calculation
         if eigen_solver == "randomized":
             # determine how many eigenvalues to request from reigh
-            if n_components is None and self.n_clusters is not None:
-                n_components = self.n_clusters
-
-            n_eigenvalues = (
-                (n_components + 1) if (n_components is not None and drop_first) else n_components
-            )
-            if n_eigenvalues is None:
+            if self.n_clusters is None:
                 n_eigenvalues = min(self.reigh_rank, L.shape[0])
+            else:
+                if n_components is None:
+                    n_components = self.n_clusters
+                n_eigenvalues = (n_components + 1) if drop_first else n_components
 
             # Shift L_sym (spectrum in [0, 2]) to 2I - L_sym in-place so reigh computes
             # the smallest eigenvalues of L_sym first without allocating a copy of L

@@ -308,3 +308,62 @@ class TestSpectral(TestCase):
             with self.assertRaises(RuntimeError):
                 spectral_fail_lanczos.fit(aff_ht)
         self.assertTrue(ht.allclose(aff_ht, aff_orig))
+
+    def test_randomized_eigengap_inference_decoupled_from_n_components(self):
+        if self.is_mps:
+            return
+
+        torch.manual_seed(42)
+        c0 = torch.randn(15, 2, dtype=torch.float64) + torch.tensor([0.0, 0.0])
+        c1 = torch.randn(15, 2, dtype=torch.float64) + torch.tensor([5.0, 0.0])
+        c2 = torch.randn(15, 2, dtype=torch.float64) + torch.tensor([0.0, 5.0])
+        x_ht = ht.array(torch.cat([c0, c1, c2], dim=0), split=0)
+
+        # When n_clusters is None, reigh must receive reigh_rank eigenvalues even if n_components is set
+        spectral = ht.cluster.SpectralClustering(
+            n_clusters=None,
+            n_components=1,
+            eigen_solver="randomized",
+            reigh_rank=15,
+            reigh_power_iter=10,
+            random_state=0,
+        )
+        with patch("heat.cluster.spectral.reigh", wraps=ht.cluster.spectral.reigh) as mock_reigh:
+            emb = spectral._SpectralClustering__spectral_embedding(x_ht, n_components=1)
+
+        self.assertEqual(mock_reigh.call_args.kwargs["n_eigenvalues"], 15)
+        self.assertEqual(spectral.n_clusters, 3)
+        self.assertEqual(emb.shape, (x_ht.shape[0], 1))
+
+    def test_randomized_explicit_n_clusters_preserves_n_components(self):
+        if self.is_mps:
+            return
+
+        torch.manual_seed(42)
+        c0 = torch.randn(15, 2, dtype=torch.float64) + torch.tensor([0.0, 0.0])
+        c1 = torch.randn(15, 2, dtype=torch.float64) + torch.tensor([5.0, 0.0])
+        c2 = torch.randn(15, 2, dtype=torch.float64) + torch.tensor([0.0, 5.0])
+        x_ht = ht.array(torch.cat([c0, c1, c2], dim=0), split=0)
+
+        cases = [
+            (3, None, 4),
+            (3, 2, 3),
+        ]
+        for n_clusters, n_components, expected_n_eigenvalues in cases:
+            with self.subTest(n_clusters=n_clusters, n_components=n_components):
+                spectral = ht.cluster.SpectralClustering(
+                    n_clusters=n_clusters,
+                    n_components=n_components,
+                    eigen_solver="randomized",
+                    reigh_rank=15,
+                    random_state=0,
+                )
+                with patch(
+                    "heat.cluster.spectral.reigh", wraps=ht.cluster.spectral.reigh
+                ) as mock_reigh:
+                    spectral.fit(x_ht)
+
+                self.assertEqual(
+                    mock_reigh.call_args.kwargs["n_eigenvalues"], expected_n_eigenvalues
+                )
+                self.assertEqual(spectral.n_clusters, 3)
