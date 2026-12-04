@@ -32,8 +32,8 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
         How to construct the similarity (affinity) matrix.
             - 'rbf' : construct the similarity matrix using a radial basis function (RBF) kernel.
             - 'euclidean' : construct the similarity matrix as euclidean distance.
-            - 'precomputed' : interpret ``X`` as precomputed affinity matrix.
-            - callable : a function that takes a data matrix of shape (n_samples, n_features) and returns an affinity matrix of shape (n_samples, n_samples).
+            - 'precomputed' : interpret ``X`` as precomputed affinity matrix. Must be a finite, symmetric, non-negative ``DNDarray`` of shape ``(n_samples, n_samples)``; copied internally before diagonal removal.
+            - callable : a function that takes a data matrix of shape ``(n_samples, n_features)`` and returns a finite, symmetric, non-negative ``DNDarray`` affinity matrix of shape ``(n_samples, n_samples)``; copied internally before diagonal removal.
     laplacian : str, default='fully_connected'
         How to calculate the graph laplacian (affinity)
         Currently supported : 'fully_connected', 'eNeighbour'
@@ -96,61 +96,159 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
         self.reigh_power_iter = reigh_power_iter
         self.reigh_rank = reigh_rank
 
-        if eigen_solver not in ["lanczos", "randomized"]:
-            raise NotImplementedError(
-                f"Currently only 'lanczos' and 'randomized' eigen_solver are supported, but got '{eigen_solver}' as input."
-            )
-        if eigen_solver == "randomized" and reigh_rank < (
-            n_clusters if n_clusters is not None else 1
-        ):
-            raise ValueError("reigh_rank must be at least equal to n_clusters")
-
-        if affinity == "rbf":
-            sig = math.sqrt(1 / (2 * gamma))
-            self._laplacian = ht.graph.Laplacian(
-                lambda x: ht.spatial.rbf(x, sigma=sig, quadratic_expansion=True),
-                definition="norm_sym",
-                mode=laplacian,
-                threshold_key=boundary,
-                threshold_value=threshold,
-            )
-
-        elif affinity == "euclidean":
-            self._laplacian = ht.graph.Laplacian(
-                lambda x: ht.spatial.cdist(x, quadratic_expansion=True),
-                definition="norm_sym",
-                mode=laplacian,
-                threshold_key=boundary,
-                threshold_value=threshold,
-            )
-        elif affinity == "precomputed":
-            self._laplacian = ht.graph.Laplacian(
-                lambda x: x.copy(),
-                definition="norm_sym",
-                mode=laplacian,
-                threshold_key=boundary,
-                threshold_value=threshold,
-            )
-        elif callable(affinity):
-            self._laplacian = ht.graph.Laplacian(
-                lambda x: affinity(x).copy(),
-                definition="norm_sym",
-                mode=laplacian,
-                threshold_key=boundary,
-                threshold_value=threshold,
-            )
-        else:
-            raise NotImplementedError("Other kernels currently not supported")
+        self.__validate_solver_and_cluster_params()
 
         if assign_labels == "kmeans":
             self._cluster = ht.cluster.KMeans(**params)
-        else:
+
+        self.__build_laplacian()
+
+        # in-place properties
+        self._labels = None
+
+    def __validate_solver_and_cluster_params(self):
+        if self.eigen_solver not in ["lanczos", "randomized"]:
+            raise NotImplementedError(
+                f"Currently only 'lanczos' and 'randomized' eigen_solver are supported, but got '{self.eigen_solver}' as input."
+            )
+        if self.eigen_solver == "randomized" and self.reigh_rank < (
+            self.n_clusters if self.n_clusters is not None else 1
+        ):
+            raise ValueError("reigh_rank must be at least equal to n_clusters")
+        if self.assign_labels != "kmeans":
             raise NotImplementedError(
                 "Other Label Assignment Algorithms are currently not available"
             )
 
-        # in-place properties
+    def __laplacian_state(self):
+        return (self.affinity, self.gamma, self.laplacian, self.threshold, self.boundary)
+
+    def __invalidate_fitted_state(self):
         self._labels = None
+        for attr in ("affinity_matrix_", "n_features_in_", "_cluster_centers"):
+            if hasattr(self, attr):
+                delattr(self, attr)
+
+    def __validate_affinity(self, aff: DNDarray, n_samples: int):
+        if not isinstance(aff, DNDarray):
+            raise ValueError(f"Affinity matrix must be a ht.DNDarray, got {type(aff)}.")
+        if aff.ndim != 2 or aff.shape != (n_samples, n_samples):
+            raise ValueError(
+                f"Affinity matrix must have shape {(n_samples, n_samples)}, got {aff.shape}."
+            )
+        if aff.is_distributed() and aff.split != 0:
+            raise NotImplementedError(f"Distribution along axis {aff.split} is not supported yet.")
+        if not ht.isfinite(aff).all().item():
+            raise ValueError("Affinity matrix must contain only finite values.")
+        if ht.any(aff < 0).item():
+            raise ValueError("Affinity matrix must be non-negative.")
+        aff_cmp = aff if aff.larray.is_floating_point() else aff.astype(ht.float64)
+        aff_t = aff_cmp.T.resplit(aff_cmp.split) if aff_cmp.is_distributed() else aff_cmp.T
+        if not ht.allclose(aff_cmp, aff_t):
+            raise ValueError("Affinity matrix must be symmetric.")
+
+    def __build_laplacian(self):
+        if self.affinity == "rbf":
+            sig = math.sqrt(1 / (2 * self.gamma))
+            self._laplacian = ht.graph.Laplacian(
+                lambda x: ht.spatial.rbf(x, sigma=sig, quadratic_expansion=True),
+                definition="norm_sym",
+                mode=self.laplacian,
+                threshold_key=self.boundary,
+                threshold_value=self.threshold,
+            )
+        elif self.affinity == "euclidean":
+            self._laplacian = ht.graph.Laplacian(
+                lambda x: ht.spatial.cdist(x, quadratic_expansion=True),
+                definition="norm_sym",
+                mode=self.laplacian,
+                threshold_key=self.boundary,
+                threshold_value=self.threshold,
+            )
+        elif self.affinity == "precomputed":
+
+            def _precomputed_affinity(x):
+                self.__validate_affinity(x, x.shape[0])
+                return x.copy()
+
+            self._laplacian = ht.graph.Laplacian(
+                _precomputed_affinity,
+                definition="norm_sym",
+                mode=self.laplacian,
+                threshold_key=self.boundary,
+                threshold_value=self.threshold,
+            )
+        elif callable(self.affinity):
+            affinity_fn = self.affinity
+
+            def _callable_affinity(x):
+                aff = affinity_fn(x)
+                self.__validate_affinity(aff, x.shape[0])
+                return aff.copy()
+
+            self._laplacian = ht.graph.Laplacian(
+                _callable_affinity,
+                definition="norm_sym",
+                mode=self.laplacian,
+                threshold_key=self.boundary,
+                threshold_value=self.threshold,
+            )
+        else:
+            raise NotImplementedError("Other kernels currently not supported")
+
+        self._laplacian_config = self.__laplacian_state()
+
+    def __sync_laplacian(self):
+        if self.__laplacian_state() != self._laplacian_config:
+            self.__build_laplacian()
+            self.__invalidate_fitted_state()
+
+    def set_params(self, **params):
+        """
+        Set the parameters of this estimator and synchronize internal graph state.
+
+        Parameters
+        ----------
+        **params : dict
+            Estimator parameters.
+
+        Returns
+        -------
+        self : SpectralClustering
+            Estimator instance.
+        """
+        old_laplacian_state = self.__laplacian_state()
+        old_fit_state = (
+            self.n_clusters,
+            self.n_components,
+            self.eigen_solver,
+            self.assign_labels,
+            self.reigh_rank,
+            self.reigh_n_oversamples,
+            self.reigh_power_iter,
+            self.lanczos_n_iter,
+        )
+
+        super().set_params(**params)
+        self.__validate_solver_and_cluster_params()
+
+        new_fit_state = (
+            self.n_clusters,
+            self.n_components,
+            self.eigen_solver,
+            self.assign_labels,
+            self.reigh_rank,
+            self.reigh_n_oversamples,
+            self.reigh_power_iter,
+            self.lanczos_n_iter,
+        )
+        if self.__laplacian_state() != old_laplacian_state:
+            self.__build_laplacian()
+            self.__invalidate_fitted_state()
+        elif new_fit_state != old_fit_state:
+            self.__invalidate_fitted_state()
+
+        return self
 
     @property
     def labels_(self) -> DNDarray:
@@ -200,6 +298,8 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
         :func:`heat.linalg.lanczos`
         :func:`heat.linalg.reigh`
         """
+        self.__sync_laplacian()
+
         effective_n_components = n_components if n_components is not None else self.n_clusters
         if effective_n_components is not None:
             if effective_n_components < 1:
@@ -336,6 +436,8 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
         --------
         :func:`__spectral_embedding`
         """
+        self.__sync_laplacian()
+
         # input sanitation
         if not isinstance(x, DNDarray):
             raise ValueError(f"input needs to be a ht.DNDarray, but was {type(x)}")
@@ -402,9 +504,15 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
         Caution: Calculation of the low-dim representation requires some time!
 
         """
+        self.__sync_laplacian()
+
         # input sanitation
         if self.affinity == "precomputed":
             raise NotImplementedError("predict is not supported when affinity='precomputed'.")
+        if self._labels is None:
+            raise ValueError(
+                "This SpectralClustering instance is not fitted yet. Call 'fit' before using 'predict'."
+            )
         if not isinstance(x, DNDarray):
             raise ValueError(f"input needs to be a ht.DNDarray, but was {type(x)}")
         if x.ndim != 2:
