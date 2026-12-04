@@ -100,6 +100,25 @@ def test_where_against_numpy(split):
 
 
 
+@pytest.mark.parametrize('split', [None, 0, 1])
+def test_where_nan_inf_not_selected(split):
+    # nan or inf in the branch that is not selected must not leak into the result
+    a = np.array([[-1.0, 0.0, 1.0], [np.e, 10.0, -5.0], [4.0, -0.5, 2.0], [0.0, 3.0, -2.0]])
+    x = ht.array(a, split=split)
+    with np.errstate(all="ignore"):
+        cases = [
+            (ht.where(x > 0, ht.log(x), 0.0), np.where(a > 0, np.log(a), 0.0)),
+            (ht.where(x != 0, 1.0 / x, 0.0), np.where(a != 0, 1.0 / a, 0.0)),
+            (ht.where(x > 0, x, float("nan")), np.where(a > 0, a, np.nan)),
+            (ht.where(x > 0, float("inf"), x), np.where(a > 0, np.inf, a)),
+            (ht.where(x <= 0, -x, ht.sqrt(-x)), np.where(a <= 0, -a, np.sqrt(-a))),
+        ]
+    for ht_res, np_res in cases:
+        assert ht_res.split == split
+        assert ht_res.shape == np_res.shape
+        np.testing.assert_allclose(ht_res.numpy(), np_res, equal_nan=True)
+
+
 class TestIndexing(TestCase):
     def test_nonzero_special_cases(self):
         # edge case: single non-zero element
