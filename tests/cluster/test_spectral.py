@@ -346,10 +346,10 @@ class TestSpectral(TestCase):
         x_ht = ht.array(torch.cat([c0, c1, c2], dim=0), split=0)
 
         cases = [
-            (3, None, 4),
-            (3, 2, 3),
+            (3, None, 3, 4),
+            (3, 2, 2, 3),
         ]
-        for n_clusters, n_components, expected_n_eigenvalues in cases:
+        for n_clusters, n_components, expected_fit_eigs, expected_emb_eigs in cases:
             with self.subTest(n_clusters=n_clusters, n_components=n_components):
                 spectral = ht.cluster.SpectralClustering(
                     n_clusters=n_clusters,
@@ -362,8 +362,13 @@ class TestSpectral(TestCase):
                     "heat.cluster.spectral.reigh", wraps=ht.cluster.spectral.reigh
                 ) as mock_reigh:
                     spectral.fit(x_ht)
-
-                self.assertEqual(
-                    mock_reigh.call_args.kwargs["n_eigenvalues"], expected_n_eigenvalues
-                )
+                self.assertEqual(mock_reigh.call_args.kwargs["n_eigenvalues"], expected_fit_eigs)
                 self.assertEqual(spectral.n_clusters, 3)
+
+                with patch(
+                    "heat.cluster.spectral.reigh", wraps=ht.cluster.spectral.reigh
+                ) as mock_reigh:
+                    spectral._SpectralClustering__spectral_embedding(
+                        x_ht, n_components=n_components
+                    )
+                self.assertEqual(mock_reigh.call_args.kwargs["n_eigenvalues"], expected_emb_eigs)

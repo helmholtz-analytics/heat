@@ -334,9 +334,9 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
             x,
             n_components=self.n_components,
             eigen_solver=self.eigen_solver,
+            drop_first=False,
             return_affinity=True,
         )
-
         params = self._cluster.get_params()
         params["n_clusters"] = self.n_clusters
         self._cluster.set_params(**params)
@@ -389,6 +389,6 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
             raise NotImplementedError(f"Distribution along axis {x.split} is not supported yet.")
 
         components = self.__spectral_embedding(
-            x, n_components=self.n_components, eigen_solver=self.eigen_solver
+            x, n_components=self.n_components, eigen_solver=self.eigen_solver, drop_first=False
         )
         return self._cluster.predict(components)
