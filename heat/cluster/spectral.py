@@ -133,7 +133,7 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
             )
         elif callable(affinity):
             self._laplacian = ht.graph.Laplacian(
-                affinity,
+                lambda x: affinity(x).copy(),
                 definition="norm_sym",
                 mode=laplacian,
                 threshold_key=boundary,
@@ -214,7 +214,12 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
         if eigen_solver == "randomized":
             # determine how many eigenvalues to request from reigh
             if self.n_clusters is None:
-                n_eigenvalues = min(self.reigh_rank, L.shape[0])
+                n_required = (
+                    ((n_components + 1) if drop_first else n_components)
+                    if n_components is not None
+                    else 0
+                )
+                n_eigenvalues = min(L.shape[0], max(self.reigh_rank, n_required))
             else:
                 if n_components is None:
                     n_components = self.n_clusters
@@ -239,7 +244,8 @@ class SpectralClustering(ht.ClusteringMixin, ht.BaseEstimator):
 
             # assess n_clusters from spectral gap if not specified by user
             if self.n_clusters is None:
-                diff = eval[1:] - eval[:-1]
+                eval_gap = eval[: min(self.reigh_rank, eval.shape[0])]
+                diff = eval_gap[1:] - eval_gap[:-1]
                 tmp = ht.argmax(diff).item()
                 self.n_clusters = tmp + 1
             if n_components is None:
