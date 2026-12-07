@@ -507,7 +507,16 @@ def __reduce_op(
             split = None
             balanced = True
             if x.comm.is_distributed():
+                # MPI.MAX/MPI.MIN compare with `<`/`>` and therefore silently drop NaNs (the
+                # outcome depends on the order in which the partial results are combined).
+                # Propagate NaNs explicitly, like torch.max/torch.min and numpy.max/numpy.min.
+                nan_mask = None
+                if reduction_op in (MPI.MAX, MPI.MIN) and partial.is_floating_point():
+                    nan_mask = torch.isnan(partial)
+                    x.comm.Allreduce(MPI.IN_PLACE, nan_mask, MPI.LOR)
                 x.comm.Allreduce(MPI.IN_PLACE, partial, reduction_op)
+                if nan_mask is not None:
+                    partial.masked_fill_(nan_mask, float("nan"))
         elif axis is not None and not keepdims:
             down_dims = len(tuple(dim for dim in axis if dim < x.split))
             split -= down_dims
