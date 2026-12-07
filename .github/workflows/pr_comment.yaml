@@ -1,0 +1,65 @@
+name: On PR Comment
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  trigger-codebase-ci:
+    name: Trigger Codebase CI via Comment
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.issue.pull_request &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+      (startsWith(github.event.comment.body, '/run-tests') || startsWith(github.event.comment.body, '/run-benchmarks'))
+    permissions:
+      contents: read
+      pull-requests: write # needed to add the 👀 acknowledgment reaction
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Acknowledge command
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+        run: |
+          gh api "repos/$REPO/issues/comments/$COMMENT_ID/reactions" -f content='eyes'
+
+      # Checks out the trusted default branch, never the fork's PR branch
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get PR metadata
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh pr view "$PR_NUMBER" --json headRefName,headRefOid,assignees \
+            --jq '"branch=\(.headRefName)\nsha=\(.headRefOid)\nauthor=\(.assignees[0].login // "heat_team")"' >> "$GITHUB_OUTPUT"
+
+      - name: Trigger Codebase Tests
+        uses: ./.github/actions/trigger_codebase_tests
+        with:
+          branch: ${{ steps.pr.outputs.branch }}
+          sha: ${{ steps.pr.outputs.sha }}
+          pr_number: ${{ github.event.issue.number }}
+          trigger_token: ${{ secrets.CX_TRIGGER_TOKEN }}
+
+      - name: Trigger Codebase Benchmarks
+        if: startsWith(github.event.comment.body, '/run-benchmarks')
+        uses: ./.github/actions/trigger_codebase_benchmarks
+        with:
+          branch: ${{ steps.pr.outputs.branch }}
+          sha: ${{ steps.pr.outputs.sha }}
+          author: ${{ steps.pr.outputs.author }}
+          pr_number: ${{ github.event.issue.number }}
+          trigger_token: ${{ secrets.CX_TRIGGER_TOKEN }}
