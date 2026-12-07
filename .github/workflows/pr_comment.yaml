@@ -16,7 +16,8 @@ jobs:
       (startsWith(github.event.comment.body, '/run-tests') || startsWith(github.event.comment.body, '/run-benchmarks'))
     permissions:
       contents: read
-      pull-requests: write # needed to add the 👀 acknowledgment reaction
+      issues: write        # needed to add the 👀 acknowledgment reaction
+      pull-requests: read  # needed for gh pr view metadata
     steps:
       - name: Harden the runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
