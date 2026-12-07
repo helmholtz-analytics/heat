@@ -1,6 +1,6 @@
 name: On PR Close
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 permissions:
   contents: write # so it can comment
