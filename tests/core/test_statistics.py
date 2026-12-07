@@ -1484,6 +1484,43 @@ class TestStatistics(TestCase):
                 sp = __split_calc(ht_data.split, ax)
                 self.assertEqual(ht_skew.split, sp)
 
+    def test_mean_var_std_nan(self):
+        # NaNs in the data must propagate to the global (axis=None) mean, var and std no matter
+        # on which process they sit, while empty or single-element local chunks must not
+        # produce NaN
+        def value(res):
+            # non-distributed ht.std returns a Python scalar
+            return res.item() if isinstance(res, ht.DNDarray) else res
+
+        size = ht.MPI_WORLD.size
+        dtypes = (np.float32,) if self.is_mps else (np.float32, np.float64)
+        for dtype in dtypes:
+            for nan_pos in (0, size, 2 * size, 3 * size - 1):
+                data = np.arange(3 * size, dtype=dtype)
+                data[nan_pos] = np.nan
+                for split in (None, 0):
+                    x = ht.array(data, split=split)
+                    self.assertTrue(np.isnan(value(ht.mean(x))))
+                    for ddof in (0, 1):
+                        self.assertTrue(np.isnan(value(ht.var(x, ddof=ddof))))
+                        self.assertTrue(np.isnan(value(ht.std(x, ddof=ddof))))
+            # NaN on the last process, which holds a single element
+            data = np.arange(size + 1, dtype=dtype)
+            data[-1] = np.nan
+            x = ht.array(data, split=0)
+            if size > 1:
+                self.assertEqual(x.lshape_map[-1, 0].item(), 1)
+            self.assertTrue(np.isnan(value(ht.mean(x))))
+            self.assertTrue(np.isnan(value(ht.var(x, ddof=1))))
+            # no NaN in the data: single-element and empty local chunks contribute correctly
+            for n in (size + 1, max(size - 1, 1)):
+                data = np.arange(n, dtype=dtype) ** 2
+                x = ht.array(data, split=0)
+                self.assertTrue(np.isclose(value(ht.mean(x)), np.mean(data)))
+                self.assertTrue(np.isclose(value(ht.var(x)), np.var(data)))
+                if n > 1:
+                    self.assertTrue(np.isclose(value(ht.var(x, ddof=1)), np.var(data, ddof=1)))
+
     def test_std(self):
         # test basics
         a = ht.arange(1, 5)

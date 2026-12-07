@@ -1022,10 +1022,10 @@ def mean(x: DNDarray, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> DND
             )
         else:
             # if x is distributed and no axis is given: return mean of the whole set
-            mu_in = torch.mean(x.larray)
-            if torch.isnan(mu_in):
-                mu_in = 0.0
             n = x.lnumel
+            # an empty local tensor has no contribution (torch.mean would return NaN); NaNs in the
+            # data itself must propagate to the result
+            mu_in = torch.mean(x.larray) if n > 0 else 0.0
             mu_tot = factories.zeros((x.comm.size, 2), device=x.device)
             mu_proc = factories.zeros((x.comm.size, 2), device=x.device)
             mu_proc[x.comm.rank] = mu_in, float(n)
@@ -2231,15 +2231,12 @@ def var(
             )
 
         else:  # case for full matrix calculation (axis is None)
-            mu_in = torch.mean(x.larray)
-            var_in = torch.var(x.larray, correction=correction)
-            # Nan is returned when local tensor is empty
-            if torch.isnan(var_in):
-                var_in = 0.0
-            if torch.isnan(mu_in):
-                mu_in = 0.0
-
             n = x.lnumel
+            # torch returns NaN for an empty local tensor (and for the corrected variance of a
+            # single element), although these carry no information about the spread. Only replace
+            # those, NaNs in the data itself must propagate to the result (via the mean).
+            mu_in = torch.mean(x.larray) if n > 0 else 0.0
+            var_in = torch.var(x.larray, correction=correction) if n > int(correction) else 0.0
             var_tot = factories.zeros((x.comm.size, 3), dtype=x.dtype, device=x.device)
             var_proc = factories.zeros((x.comm.size, 3), dtype=x.dtype, device=x.device)
             var_proc[x.comm.rank] = var_in, mu_in, float(n)
