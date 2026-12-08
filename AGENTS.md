@@ -27,7 +27,9 @@
 - Python: Follow PEP 8 and use type hints (mypy strict mode).
 - Formatting: Ruff (line length 100).
 - Docstyle: NumPy convention (see Heat docstring standard).
-- Imports: Use `import heat as ht` and `import numpy as np`.
+- Imports:
+  - **Inside `heat/` (library source code):** Use relative imports (e.g., `from . import stride_tricks`, `from ..core import factories, sanitation`) instead of `import heat as ht` to avoid circular imports during package initialization. Match the import style of neighboring files in the same subpackage, and when adding new public functions, classes, or submodules, update all corresponding `__init__.py` files (including `__all__` and re-exports) so they are properly exposed.
+  - **Outside `heat/` (e.g., `tests/`, scripts, examples):** Use `import heat as ht` and `import numpy as np`.
 - Incremental changes: When addressing PR review feedback, make targeted edits rather than rewriting entire functions from scratch.
 
 ## Testing instructions

@@ -54,7 +54,9 @@ Keep in mind that the code must run on diverse hardware including GPUs. Don't wo
 
 ## Stylistic Guidelines
 * **Python Standards:** The pre-commit hook will enforce [PEP 8](https://www.python.org/dev/peps/pep-0008/) compliance.
-* **Imports:** Use `import heat as ht` and `import numpy as np`.
+* **Imports:**
+  * **Inside `heat/` (library source code):** Use relative imports (e.g., `from . import ...`, `from ..core import ...`) instead of `import heat as ht` to avoid circular imports during package initialization. When adding new public functions, classes, or submodules, update the corresponding `__init__.py` files (including `__all__` and re-exports) so they are properly exposed.
+  * **Outside `heat/` (e.g., `tests/`, scripts, examples):** Use `import heat as ht` and `import numpy as np`.
 * **Documentation:** All public functions must follow the [Heat docstring standard](https://heat.readthedocs.io/en/stable/documentation_howto.html).
 
 ## LLM and AI Usage
