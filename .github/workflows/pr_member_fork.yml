@@ -1,4 +1,4 @@
-name: On Member Fork PR
+name: On PR from Member Fork
 
 on:
   pull_request_target:
