@@ -34,7 +34,7 @@ A `DNDarray` combines a local `torch.Tensor` with global distribution metadata:
 ### Critical invariants
 
 1. **Single split axis (1D decomposition only):** A `DNDarray` is partitioned across ranks along **at most one dimension** (`split` is a single `int` or `None`; multi-axis or 2D block-cyclic process-grid distributions are not supported). Every non-split dimension is completely local on every rank (`A.lshape[i] == A.shape[i]` for all `i != A.split`).
-2. **Unbalanced and empty shards:** When `gshape[split]` is not divisible by `comm.size` (or when `gshape[split] < comm.size`), ranks have different `lshape[split]`, and trailing ranks can hold **0 elements** (`0 in A.lshape`). Never assume `A.lshape` is identical across ranks without checking `A.is_balanced()`.
+2. **Unbalanced and empty shards:** When `gshape[split]` is not divisible by `comm.size` (or when `gshape[split] < comm.size`), ranks have different `lshape[split]`, and trailing ranks can hold **0 elements** (`0 in A.lshape`). Do not use `A.is_balanced()` as a test for equal shard sizes. A balanced array can have shard sizes that differ by one, for example 2, 2, 1, 1 for six elements on four ranks. Compare `A.lshape_map` when an algorithm requires equal shard sizes.
 3. **Global vs. local indexing:** Slices and indices computed from `comm.chunk(...)` or `A.counts_displs()` are in **global** coordinates (`0 .. gshape[split]`). Subtract the rank's starting offset before indexing `A.larray`.
 4. **Batched dimensions:** Matrix operations in `heat.core.linalg` must support leading batch dimensions (`A.ndim > 2`). When `A.split < A.ndim - 2`, the matrix dimensions `(M, N)` are completely local on every rank and no MPI communication is needed.
 5. **Constructing outputs:**
