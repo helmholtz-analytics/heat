@@ -20,7 +20,7 @@
 - **Handle unbalanced and empty shards:** Do not assume `A.lshape` is equal across ranks or non-empty (`0 in A.lshape` occurs when `A.shape[A.split] < A.comm.size`).
 - **MPI resource hygiene:** Explicitly call `.Free()` on any temporary MPI communicators or `MPI.Group` handles created during execution.
 - **Deep learning over MPI, not `torch.distributed`:** Do not initialize `torch.distributed` process groups or use PyTorch `DDP`. Use Heat's MPI-backed `ht.nn.DataParallel`, `ht.optim.DataParallelOptimizer`, and `ht.utils.data.DistributedDataLoader` / `DistributedDataset`, and always iterate `DistributedDataLoader` inside `with iter(loader) as batches:` so pending non-blocking `Itake` requests are drained on all ranks.
-- **Consistent distributed iteration:** When a `DistributedDataLoader` input is distributed, all participating ranks must use matching batch sizes, remainder policies, and iteration counts. Stop an iteration early on every participating rank, or on none.
+- **Consistent distributed iteration:** When a `DistributedDataLoader` input is distributed, all participating ranks must use matching batch sizes, remainder policies, `prefetch_factor` values, and iteration counts. Stop an iteration early on every participating rank, or on none.
 
 ## Code style and quality
 - Use `pre-commit install` to enforce coding standards.
