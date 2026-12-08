@@ -36,7 +36,7 @@
 - Use `mpirun -n <N> pytest tests/` to run the unit tests where `<N>` is the number of MPI processes. Test with 1, 2, 3, and 5 processes (3 and 5 exercise unbalanced chunks and empty shards).
 - If GPUs are available, also test with `HEAT_TEST_USE_DEVICE="gpu" mpirun -n <N> pytest`.
 - Every unit test for a distributed operation that succeeds and returns arrays (`DNDarray`) must verify numerical results against NumPy/SciPy/PyTorch **and** assert the output's `split` and `lshape` across ranks. Tests for rejected or invalid inputs only need to assert the expected exception (e.g., via `pytest.raises`) without output assertions.
-- Do not install missing dependencies and do not edit any files by yourself. First check whether an environment is active. If not, load the environment and try the tests again. Otherwise ask for permission.
+- File edits explicitly requested by the user are allowed, but do not install missing dependencies or make unsolicited changes - such as modifying environment or dependency configurations (e.g., `scripts/heat_dev.yml`, `pyproject.toml`) or editing unrelated files—without asking for permission first. When running tests, first check whether an environment is active; if not, load the environment and try the tests again, otherwise ask for permission.
 
 ## Project structure
 - `heat/classification` - Classification models like kneighbours
