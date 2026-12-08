@@ -1,0 +1,74 @@
+name: On Member Fork PR
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+    paths:
+      - '.github/**'
+      - 'heat/**'
+      - 'tests/**'
+      - 'codecov.yml'
+
+concurrency:
+  group: pr-member-fork-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  trigger-tests:
+    name: Trigger Codebase Tests (Member Fork)
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.head.repo.fork &&
+      contains(fromJSON('["OWNER", "MEMBER"]'), github.event.pull_request.author_association) &&
+      !startsWith(github.head_ref, 'dependabot')
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      # Checks out the trusted default branch, never the fork's PR branch
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Trigger Codebase Tests
+        uses: ./.github/actions/trigger_codebase_tests
+        with:
+          branch: ${{ github.head_ref }}
+          sha: ${{ github.event.pull_request.head.sha }}
+          pr_number: ${{ github.event.pull_request.number }}
+          trigger_token: ${{ secrets.CX_TRIGGER_TOKEN }}
+
+  trigger-benchmarks:
+    name: Trigger Codebase Benchmarks (Member Fork)
+    runs-on: ubuntu-latest
+    needs: trigger-tests
+    if: >-
+      github.event.pull_request.head.repo.fork &&
+      contains(fromJSON('["OWNER", "MEMBER"]'), github.event.pull_request.author_association) &&
+      !startsWith(github.head_ref, 'dependabot') &&
+      contains(github.event.pull_request.labels.*.name, 'benchmark PR')
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Trigger Codebase Benchmarks
+        uses: ./.github/actions/trigger_codebase_benchmarks
+        with:
+          branch: ${{ github.head_ref }}
+          sha: ${{ github.event.pull_request.head.sha }}
+          author: ${{ github.event.pull_request.assignee.login || 'heat_team' }}
+          pr_number: ${{ github.event.pull_request.number }}
+          trigger_token: ${{ secrets.CX_TRIGGER_TOKEN }}
