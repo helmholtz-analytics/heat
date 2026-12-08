@@ -50,7 +50,7 @@ A `DNDarray` combines a local `torch.Tensor` with global distribution metadata:
 
 - **Direct tensor buffers:** Pass `DNDarray` or `torch.Tensor` directly to `Bcast`, `Ibcast`, `Allreduce`, `Iallreduce`, `Reduce`, `Scan`, `Exscan`, `Gather`, `Gatherv`, `Allgather`, `Allgatherv`, `Scatter`, `Scatterv`, `Alltoall`, `Alltoallv`, `Send`, `Isend`, `Recv`, and `Irecv`.
 - **Non-contiguous tensors and GPU staging:** `MPICommunication` builds derived MPI vector datatypes for strided tensors in point-to-point, broadcast, gather/scatter, allgather, and all-to-all calls, **but not in reductions or scans** (`Allreduce`, `Iallreduce`, `Reduce`, `Scan`, `Exscan`, etc.), which currently operate on flat contiguous storage and can corrupt or skip elements on matching non-contiguous views—always pass `.contiguous()` buffers to reductions. CUDA/ROCm tensors are staged through host memory when `GPU_AWARE_MPI` is `False` (copied back on `Wait()` for non-blocking `MPIRequest` calls).
-- **Axis-aware collectives:** Collectives such as `Allgatherv(..., recv_axis=...)`, `Gatherv(..., axis=...)`, `Scatterv(..., axis=...)`, and `Alltoallv(..., send_axis=..., recv_axis=...)` pack and unpack along arbitrary axes.
+- **Axis-aware collectives:** Collectives such as `Allgatherv(..., recv_axis=...)`, `Gatherv(..., axis=...)`, `Scatterv(..., axis=...)`, and `Alltoallv(..., send_axis=..., recv_axis=...)` pack and unpack along arbitrary axes, except that on multiple ranks `Alltoallv` with `send_axis == recv_axis >= 2` (such as `send_axis=2` and `recv_axis=2`) raises `NotImplementedError`.
 - **Communicator and group cleanup:** Whenever creating temporary sub-communicators or groups (`comm.Split`, `comm.Create_group`, `comm.group.Incl`), explicitly call `.Free()` on them before returning so iterative algorithms do not exhaust MPI communicator handles.
 
 ---
@@ -69,9 +69,8 @@ Match new implementations to the closest existing pattern in the codebase:
 4. **All-pairs and matrix multiplication (`heat/core/linalg/basics.py` -> `matmul`, `outer`; `heat/spatial/distance.py`):**
    - Keep one operand stationary and circulate shards of the other using point-to-point ring exchanges (`Send`/`Recv`) or pipelined non-blocking broadcasts (`Ibcast` with a small prefetch window), accumulating into a distributed output `DNDarray`.
 5. **Block matrix decompositions (`heat/core/linalg/qr.py`):**
-   - For tall-skinny row-split matrices (`split = -2`), compute local QR on `A.larray`, reduce small `(N, N)` upper-triangular `R` factors along a communication tree (`Gatherv`/`Scatterv`), accumulate orthogonal tree factors, and apply a single local matrix multiplication at the end.
-   - For column-split (`split = -1`) or non-tall-skinny row-split matrices, use column-block Gram-Schmidt with broadcast/allreduce of panel blocks.
-
+   - For row-split matrices (`split = -2`) whose largest local row shard has at least as many rows as columns (`A.lshape_map[:, -2].max() >= A.shape[-1]`), use TS-QR: compute local QR on `A.larray`, reduce small `(N, N)` upper-triangular `R` factors along a communication tree (`Gatherv`/`Scatterv`), accumulate orthogonal tree factors, and apply a single local matrix multiplication at the end.
+   - For column-split matrices (`split = -1`), or row-split matrices (`split = -2`) whose largest local row shard has fewer rows than columns (`A.lshape_map[:, -2].max() < A.shape[-1]`), use column-block Gram-Schmidt with broadcast/allreduce of panel blocks.
 ---
 
 ## Distributed machine learning algorithms (scikit-learn API)
