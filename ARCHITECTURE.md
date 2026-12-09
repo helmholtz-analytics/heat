@@ -8,7 +8,7 @@ Heat is built to process massive datasets whose global memory footprint (`A.nbyt
 
 **Never implement a distributed algorithm by gathering or replicating the raw distributed input operands onto every rank (e.g., via `resplit_(None)`, `Allgather`, or `Gather`) just to call a single-process PyTorch function.**
 
-- **Memory scaling:** Per-rank memory allocations must scale with the local shard size (`O(prod(A.lshape))`), not the global input size (`O(prod(A.shape))`).
+- **Memory scaling:** Output shards may be sized by the distributed result's local shape (`O(prod(out.lshape))`), while input-derived copies and workspace buffers must scale with the input local shard size (`O(prod(A.lshape))`), never the global input size (`O(prod(A.shape))`).
 - **When gathering is acceptable:** Gathering or replicating (`split=None`) is valid *after* local processing, reduction, or sketching has reduced the data to a provably small size independent of the large distributed dimension (for example, scalars, 1D histograms/bincounts, small sketches, or small `(k, k)` factors such as `R` in tall-skinny QR).
 - **Role of PyTorch:** PyTorch (`torch.*`) is used as the single-process compute kernel on local `torch.Tensor` shards (`DNDarray.larray`), never as a shortcut on gathered global inputs.
 - **Role of MPI:** MPI (`DNDarray.comm`) exchanges only the minimal data required between shards (reduced partials, halo slices, panel blocks, or ring-passed chunks).
