@@ -69,8 +69,9 @@ Match new implementations to the closest existing pattern in the codebase:
 4. **All-pairs and matrix multiplication (`heat/core/linalg/basics.py` -> `matmul`, `outer`; `heat/spatial/distance.py`):**
    - Keep one operand stationary and circulate shards of the other using point-to-point ring exchanges (`Send`/`Recv`) or pipelined non-blocking broadcasts (`Ibcast` with a small prefetch window), accumulating into a distributed output `DNDarray`.
 5. **Block matrix decompositions (`heat/core/linalg/qr.py`):**
-   - For row-split matrices (`split = -2`) whose largest local row shard has at least as many rows as columns (`A.lshape_map[:, -2].max() >= A.shape[-1]`), use TS-QR: compute local QR on `A.larray`, gather the local `R`-factor heights (`R_loc.shape[-2]`, which are `< N` or `0` on short/empty shards) to reduce `R` along a communication tree (`Gatherv`/`Scatterv`), accumulate orthogonal tree factors, and apply a single local matrix multiplication at the end.
-   - For column-split matrices (`split = -1`), or row-split matrices (`split = -2`) whose largest local row shard has fewer rows than columns (`A.lshape_map[:, -2].max() < A.shape[-1]`), use column-block Gram-Schmidt with broadcast/allreduce of panel blocks.
+   - For row-split matrices (`A.split == A.ndim - 2`) whose largest local row shard has at least as many rows as columns (`A.lshape_map[:, -2].max() >= A.shape[-1]`), use TS-QR: compute local QR on `A.larray`, gather the local `R`-factor heights (`R_loc.shape[-2]`, which are `< N` or `0` on short/empty shards) to reduce `R` along a communication tree (`Gatherv`/`Scatterv`), accumulate orthogonal tree factors, and apply a single local matrix multiplication at the end.
+   - For column-split matrices (`A.split == A.ndim - 1`), or row-split matrices (`A.split == A.ndim - 2`) whose largest local row shard has fewer rows than columns (`A.lshape_map[:, -2].max() < A.shape[-1]`), use column-block Gram-Schmidt with broadcast/allreduce of panel blocks.
+
 ---
 
 ## Distributed machine learning algorithms (scikit-learn API)
