@@ -64,8 +64,8 @@ Match new implementations to the closest existing pattern in the codebase:
 2. **Elementwise binary operations (`heat/core/_operations.py` -> `__binary_op`):**
    - Validate and align operand distributions with `sanitation.sanitize_distribution` (which redistributes out-of-place only when `split` axes match but `lshape_map`s differ), then execute the PyTorch kernel on `t1.larray` and `t2.larray`.
 3. **Reductions and scans (`heat/core/_operations.py` -> `__reduce_op`, `__cum_op`; `heat/core/statistics.py`):**
-   - **Reduction axis != `x.split`:** Reduce `x.larray` locally with PyTorch; no MPI communication occurs, and `output_split` shifts down by 1 for each reduced axis `< x.split` (unless `keepdims=True`).
-   - **Reduction axis == `x.split` or `axis is None`:** Supply the operation's neutral element when `0 in x.lshape`, compute the local partial reduction on `x.larray`, and combine partials via `x.comm.Allreduce` (or `x.comm.Exscan` for cumulative operations), returning `split=None`.
+   - **Axis != `x.split`:** Compute locally on `x.larray` with PyTorch (no MPI); reductions shift `output_split` down by 1 per reduced axis `< x.split` (unless `keepdims=True`), while cumulative operations keep `split=x.split`.
+   - **Axis == `x.split` (or `axis is None`):** Supply the neutral element when `0 in x.lshape` and compute local partials on `x.larray`: ordinary reductions (`__reduce_op`) combine partials via `x.comm.Allreduce` and return `split=None`, whereas cumulative operations (`__cum_op`) combine partials via `x.comm.Exscan` and preserve the distributed result (`split=x.split`; see `heat/core/_operations.py`).
 4. **All-pairs and matrix multiplication (`heat/core/linalg/basics.py` -> `matmul`, `outer`; `heat/spatial/distance.py`):**
    - Keep one operand stationary and circulate shards of the other using point-to-point ring exchanges (`Send`/`Recv`) or pipelined non-blocking broadcasts (`Ibcast` with a small prefetch window), accumulating into a distributed output `DNDarray`.
 5. **Block matrix decompositions (`heat/core/linalg/qr.py`):**
