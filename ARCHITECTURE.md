@@ -61,8 +61,8 @@ Match new implementations to the closest existing pattern in the codebase:
 
 1. **Elementwise local operations (`heat/core/_operations.py` -> `__local_op`):**
    - Apply the PyTorch kernel directly to `x.larray` with zero MPI communication and preserve `gshape`, `split`, and `balanced`.
-2. **Elementwise binary operations (`heat/core/_operations.py` -> `__binary_op`):**
-   - Validate and align operand distributions with `sanitation.sanitize_distribution` (which redistributes out-of-place only when `split` axes match but `lshape_map`s differ), then execute the PyTorch kernel on `t1.larray` and `t2.larray`.
+2. **Elementwise binary operations (`heat/core/_operations.py` -> `__binary_op`; `heat/core/sanitation.py` -> `sanitize_distribution`):**
+   - Validate and align operand distributions with `sanitation.sanitize_distribution`, then execute the PyTorch kernel on `t1.larray` and `t2.larray`. Out-of-place redistribution occurs only when `split` axes match with differing `lshape_map`s, or when broadcasting a singleton operand (length `1` along a target split axis of length `> 1`), which calls `resplit(None)` and replicates the full operand (including large non-split dimensions) onto every rank.
 3. **Reductions and scans (`heat/core/_operations.py` -> `__reduce_op`, `__cum_op`; `heat/core/statistics.py`):**
    - **Replicated (`x.split is None`) or `x.split` not in normalized reduction axes:** Compute locally on `x.larray` (no MPI); for split inputs, reductions shift `output_split` down per reduced axis `< x.split` (unless `keepdims=True`), while scans keep `split=x.split`.
    - **`x.split is not None` and `x.split` in normalized reduction axes (including `axis is None` for reductions):** Compute local partials on `x.larray` (using the neutral element for empty shards where `0 in x.lshape`); `__reduce_op` combines via `Allreduce` (`split=None`), while `__cum_op` (`axis == x.split`) combines via `Exscan` (`split=x.split`).
