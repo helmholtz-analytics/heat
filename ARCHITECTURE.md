@@ -17,60 +17,38 @@ Heat is built to process massive datasets whose global memory footprint (`A.nbyt
 
 ## The `DNDarray` data model (`heat/core/dndarray.py`)
 
-A `DNDarray` combines a local `torch.Tensor` with global distribution metadata:
-
-| Attribute / property | Meaning |
-| :--- | :--- |
-| `larray` | Process-local `torch.Tensor` holding this rank's shard. |
-| `shape` / `gshape` | Global tuple shape across all MPI ranks. |
-| `lshape` | Local tuple shape (`tuple(larray.shape)`) on the calling rank. |
-| `split` | `int` axis along which the array is partitioned across ranks, or `None` if replicated on every rank. |
-| `comm` | `Communication` instance (`MPICommunication`, defaulting to `MPI_WORLD`). |
-| `device` | `ht.Device` (`cpu` or `gpu`, covering CUDA and ROCm). |
-| `dtype` | Canonical Heat `datatype` (`ht.float32`, `ht.float64`, `ht.int64`, `ht.complex64`, etc.). |
-| `balanced` | `bool` or `None` indicating whether chunks follow `comm.chunk(gshape, split)` evenly. |
-| `lshape_map` | `(comm.size, ndim)` `torch.Tensor` mapping each rank to its `lshape`. |
+A `DNDarray` wraps a process-local `torch.Tensor` (`larray`) together with global distribution metadata (`shape`/`gshape`, `lshape`, `split`, `comm`, `device`, `dtype`, `balanced`, and `lshape_map`—see `heat/core/dndarray.py` for property definitions).
 
 ### Critical invariants
 
-1. **Single split axis (1D decomposition only):** A `DNDarray` is partitioned across ranks along **at most one dimension** (`split` is a single `int` or `None`; multi-axis or 2D block-cyclic process-grid distributions are not supported). Every non-split dimension is completely local on every rank (`A.lshape[i] == A.shape[i]` for all `i != A.split`).
-2. **Unbalanced and empty shards:** When `gshape[split]` is not divisible by `comm.size` (or when `gshape[split] < comm.size`), ranks have different `lshape[split]`, and trailing ranks can hold **0 elements** (`0 in A.lshape`). Do not use `A.is_balanced()` as a test for equal shard sizes. A balanced array can have shard sizes that differ by one, for example 2, 2, 1, 1 for six elements on four ranks. Compare `A.lshape_map` when an algorithm requires equal shard sizes.
-3. **Global vs. local indexing:** Slices and indices computed from `comm.chunk(...)` or `A.counts_displs()` are in **global** coordinates (`0 .. gshape[split]`). Before indexing `A.larray`, subtract the rank's starting offset: use the offset from `comm.chunk(...)` only for balanced arrays, and the rank's displacement from `A.counts_displs()` for unbalanced arrays (or in general).
-4. **Batched dimensions:** Matrix operations in `heat.core.linalg` must support leading batch dimensions (`A.ndim > 2`). When `A.split < A.ndim - 2`, `A`'s matrix dimensions `(M, N)` are local on every rank, so no MPI communication is needed provided any additional operands also have local matrix dimensions (aligned batch split or `split=None`).
+1. **Single split axis (1D decomposition):** `split` is a single `int` or `None` (multi-axis or 2D block-cyclic grids are not supported), so non-split dimensions are completely local (`A.lshape[i] == A.shape[i]` for all `i != A.split`).
+2. **Unbalanced and empty shards:** When `gshape[split]` is not divisible by `comm.size` (or `< comm.size`), `lshape[split]` varies across ranks and trailing ranks can be empty (`0 in A.lshape`). Do not use `A.is_balanced()` to check for equal shard sizes—a balanced array can still differ by 1 (e.g., `[2, 2, 1, 1]` for 6 elements on 4 ranks). Compare `A.lshape_map` when equal shard sizes are required.
+3. **Global vs. local indexing:** Slices and indices from `comm.chunk(...)` or `A.counts_displs()` use **global** coordinates (`0 .. gshape[split]`). Before indexing `A.larray`, subtract the rank's starting offset (from `comm.chunk(...)` only when `A` is balanced; from `A.counts_displs()` displacements when unbalanced or in general).
+4. **Batched dimensions:** Routines in `heat.core.linalg` must support leading batch dimensions (`A.ndim > 2`), where `A.split < A.ndim - 2` keeps `A`'s matrix dimensions `(M, N)` local on every rank (inspect the target routine, e.g., `heat/core/linalg/basics.py` for `matmul`, for supported operand batch-split combinations).
 5. **Constructing outputs:**
-   - Use `DNDarray(local_tensor, gshape=..., dtype=..., split=..., device=..., comm=..., balanced=...)` when global shape, split axis, and balance state are already known locally (zero MPI overhead).
-   - Use `factories.array(local_tensor, is_split=axis, device=..., comm=...)` when each rank holds a local shard and `gshape` / `balanced` must be inferred across `comm`.
-   - Beware of `factories.zeros_like(a)` / `empty_like(a)`: they always allocate a **balanced** `DNDarray`. If `a.balanced` is `False`, `zeros_like(a).lshape` will differ from `a.lshape`.
+   - `DNDarray(local_tensor, gshape=..., dtype=..., split=..., device=..., comm=..., balanced=...)`: use when `gshape`, `split`, and `balanced` are already known locally (zero MPI).
+   - `factories.array(local_tensor, is_split=axis, device=..., comm=...)`: use when `gshape` and `balanced` must be inferred across `comm`.
+   - `factories.zeros_like(a)` / `empty_like(a)` always allocate a **balanced** `DNDarray`, so their `lshape` differs from `a.lshape` whenever `a.balanced` is `False`.
 
 ---
 
 ## Communication layer (`heat/core/communication.py`)
 
-`MPICommunication` wraps an `mpi4py` communicator and handles PyTorch interoperability automatically:
+`MPICommunication` wraps `mpi4py` and accepts `DNDarray` or `torch.Tensor` buffers directly (inspect `heat/core/communication.py` for axis-aware collectives, strided datatypes, and host staging when `GPU_AWARE_MPI` is `False`):
 
-- **Direct tensor buffers:** Pass `DNDarray` or `torch.Tensor` directly to `Bcast`, `Ibcast`, `Allreduce`, `Iallreduce`, `Reduce`, `Scan`, `Exscan`, `Gather`, `Gatherv`, `Allgather`, `Allgatherv`, `Scatter`, `Scatterv`, `Alltoall`, `Alltoallv`, `Send`, `Isend`, `Recv`, and `Irecv`.
-- **Non-contiguous tensors and GPU staging:** `MPICommunication` builds derived MPI datatypes for strided tensors in most collectives, but reductions and scans require contiguous buffers (for a non-contiguous `out` view, retain `out_contig = out.contiguous()` and copy the result back via `out.copy_(out_contig)` after completion). CUDA/ROCm tensors are staged through host memory when `GPU_AWARE_MPI` is `False`—inspect `heat/core/communication.py` before relying on automatic strided handling or `MPIRequest.Wait()` copy-back in edge cases.
-- **Axis-aware collectives:** `Allgatherv`, `Gatherv`, and `Scatterv` pack/unpack along arbitrary axes (`axis` / `recv_axis`). `Alltoallv` does too, except on multiple ranks when `send_axis >= 2` or `recv_axis >= 2` (equal axes raise `NotImplementedError` and supplied variable counts are ignored in favor of tensor shape; see `__alltoall_like` in `heat/core/communication.py`).
-- **Communicator and group cleanup:** Whenever creating temporary sub-communicators or groups (`comm.Split`, `comm.Create_group`, `comm.group.Incl`), explicitly call `.Free()` on them before returning so iterative algorithms do not exhaust MPI communicator handles.
+- **Contiguous reduction/scan buffers:** Reductions and scans require contiguous buffers; for a non-contiguous `out` view, reduce into `out_contig = out.contiguous()` and copy back via `out.copy_(out_contig)`.
+- **Communicator and group cleanup:** Explicitly call `.Free()` on any temporary sub-communicators or `MPI.Group` handles (`comm.Split`, `comm.Create_group`, `comm.group.Incl`) before returning so iterative algorithms do not exhaust MPI handles.
 
 ---
 
 ## Canonical distributed patterns
 
-Match new implementations to the closest existing pattern in the codebase:
+Before implementing a new operation, inspect the closest reference implementation so you reuse Heat's existing collective patterns rather than inventing new ones:
 
-1. **Elementwise local operations (`heat/core/_operations.py` -> `__local_op`):**
-   - Apply the PyTorch kernel directly to `x.larray` with zero MPI communication and preserve `gshape`, `split`, and `balanced`.
-2. **Elementwise binary operations (`heat/core/_operations.py` -> `__binary_op`; `heat/core/sanitation.py` -> `sanitize_distribution`):**
-   - Validate and align operand distributions with `sanitation.sanitize_distribution`, then execute the PyTorch kernel on `t1.larray` and `t2.larray`. Out-of-place redistribution occurs when `split` axes match with differing `lshape_map`s, or when broadcasting a singleton operand (length `1` along a target split axis of length `> 1`), which calls `resplit(None)`—this replication is only valid when the operand's non-split extent is small; for large operands, use a non-replicating chunked or ring/broadcast pattern instead.
-3. **Reductions and scans (`heat/core/_operations.py` -> `__reduce_op`, `__cum_op`; `heat/core/statistics.py`):**
-   - **Replicated (`x.split is None`) or `x.split` not in normalized reduction axes:** Compute locally on `x.larray` (no MPI); for split inputs, reductions shift `output_split` down per reduced axis `< x.split` (unless `keepdims=True`), while scans keep `split=x.split`.
-   - **`x.split is not None` and `x.split` in normalized reduction axes (including `axis is None` for reductions):** Compute local partials on `x.larray` (using the neutral element for empty shards where `0 in x.lshape`); `__reduce_op` combines via `Allreduce` (`split=None`), while `__cum_op` (`axis == x.split`) combines via `Exscan` (`split=x.split`).
-4. **All-pairs and matrix multiplication (`heat/core/linalg/basics.py` -> `matmul`, `outer`; `heat/spatial/distance.py`):**
-   - Keep one operand stationary and circulate shards of the other via point-to-point ring exchanges (`Send`/`Recv`) or pipelined `Ibcast` windows, accumulating into a distributed `DNDarray`.
-5. **Block matrix decompositions (`heat/core/linalg/qr.py`):**
-   - **TS-QR (`A.split == A.ndim - 2` and `A.lshape_map[:, -2].max() >= A.shape[-1]`):** Run local QR on `A.larray`, gather local `R`-factor heights (`R_loc.shape[-2]`, handling short/empty shards) before `Gatherv`/`Scatterv` tree reduction of `R`, and apply accumulated orthogonal tree factors locally.
-   - **Column-block Gram-Schmidt:** Used when `A.split == A.ndim - 1`, or when `A.split == A.ndim - 2` with `A.lshape_map[:, -2].max() < A.shape[-1]`.
+- **Elementwise unary & binary ops:** `heat/core/_operations.py` (`__local_op`, `__binary_op`) and `heat/core/sanitation.py` (`sanitize_distribution`—note that broadcasting a length-1 split axis replicates the operand via `resplit(None)`, which is only acceptable when non-split dimensions are small).
+- **Reductions & scans:** `heat/core/_operations.py` (`__reduce_op`, `__cum_op`) and `heat/core/statistics.py` (handle empty shards where `0 in x.lshape` using the operation's neutral element).
+- **All-pairs & matrix multiplication:** `heat/core/linalg/basics.py` (`matmul`, `outer`) and `heat/spatial/distance.py` (ring `Send`/`Recv` or pipelined `Ibcast` windows).
+- **Block decompositions:** `heat/core/linalg/qr.py` (TS-QR vs. column-block Gram-Schmidt depending on `split` and local shard aspect ratio).
 
 ---
 
@@ -87,15 +65,11 @@ Heat provides distributed classical machine learning estimators, transformers, a
 
 ## Distributed deep learning and data loading
 
-Heat bridges distributed `DNDarray` datasets with standard single-process PyTorch models (`torch.nn.Module`) and optimizers (`torch.optim.Optimizer`) over MPI, without initializing `torch.distributed` process groups:
+Heat bridges `DNDarray` datasets with standard PyTorch modules and optimizers over MPI without `torch.distributed` process groups—inspect `heat/utils/data/datatools.py`, `heat/nn`, and `heat/optim` for collective and sampler semantics:
 
-- **Dataset splitting (`heat/utils/data/datatools.py` -> `create_train_val_split`):** Shuffles aligned `DNDarray`s along `sample_axis` using a shared permutation seed (broadcast from rank 0 when `seed=None`) and extracts splits via `take`, preserving each array's `split` axis, `dtype`, `device`, and `comm`.
-- **Distributed batch loading (`heat/utils/data/datatools.py` -> `DistributedDataLoader`):** Partitions a shared global sample order (`seed + epoch`) across ranks, retrieves complete samples asynchronously via non-blocking `Itake` (`TakeRequest`) calls (redistributing feature-split batches along axis 0 when needed), and yields local `torch.Tensor` batches on `device`.
-  - When `drop_last=False`, global indices are padded so every rank executes the same number of batches.
-  - Because iterators hold a prefetch queue of pending `Itake` requests, always iterate inside a context manager (`with iter(loader) as batches:`) or call `.close()` consistently across all ranks when stopping early. All ranks must use the same `batch_size`, `drop_last`, and `prefetch_factor` and stop after the same number of batches, so that early stopping and closing drain the same number of pending requests on every rank.
-- **PyTorch `DataLoader` interoperability (`heat/utils/data/datatools.py` -> `DistributedDataset`):** Wraps one or more `DNDarray`s as a map-style dataset for `torch.utils.data.DataLoader` (must be used with `num_workers=0` and an identity `collate_fn`), gathering requested batch indices via `Allgather` and assembling local batches via `take`. If any input is distributed, every process must make matching batch-retrieval calls (the same number of batches, each with the same number of samples), but each process may request different sample indices (for example, via `DistributedSampler` with the communicator's rank and size).
-- **Data-parallel model and optimizer wrappers (`heat/nn`, `heat/optim`):** `ht.nn.DataParallel` and `ht.optim.DataParallelOptimizer` replicate model parameters across `comm` and synchronize/average gradients over MPI during `backward()` and `step()`. Constructing `ht.nn.DataParallel` calls `reset_parameters()` with a fixed seed on every submodule that defines it, discarding existing weights in those submodules, so load checkpoints on every rank after wrapping the model. Every rank must execute the same forward, backward, and optimizer step sequence; never guard training steps behind `if comm.rank == 0:`. In the default non-blocking mode, `step()` only sets `update_next`; the pending update is applied during the next training-mode forward pass or when `model.eval()` is called. Call `model.eval()` before checkpointing, because saving right after `step()` can capture the parameters from before the update.
-- **Distributed evaluation:** For aligned `split=0` validation or test arrays, call `model.eval()` and then run inference directly on `DNDarray.larray` under `torch.no_grad()` and aggregate local metrics (such as correct prediction counts and sample counts) via `comm.allreduce(...)`.
+- **No `torch.distributed` / `DDP`:** Use `ht.nn.DataParallel`, `ht.optim.DataParallelOptimizer`, and `ht.utils.data.DistributedDataLoader` / `DistributedDataset`.
+- **Collective lockstep & cleanup:** All participating ranks must execute matching forward, backward, `step()`, and batch-loading counts (never guard training steps behind `if comm.rank == 0:`). Always iterate `DistributedDataLoader` via `with iter(loader) as batches:` (or call `.close()` on all ranks) so pending non-blocking `Itake` requests are drained.
+- **Deferred parameter updates & evaluation:** In default non-blocking mode, `DataParallelOptimizer.step()` defers applying updates until the next training forward pass or `model.eval()`—call `model.eval()` before checkpointing or running `torch.no_grad()` inference on `split=0` local shards.
 
 ---
 
