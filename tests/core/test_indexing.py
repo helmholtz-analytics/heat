@@ -164,6 +164,17 @@ def test_where_dtype_inference_ignores_torch_default_device():
     assert res.dtype == ht.float64
     assert res.numpy().tolist() == [1.0, 4.0]
 
+
+def test_where_mixed_ndim_split_branches():
+    # replicated 1-d cond, split 1-d x and split 2-d y: the result keeps the split of y
+    cond = ht.array([True, False, True, False])
+    x = ht.arange(4, dtype=ht.float32, split=0)
+    y = -ht.arange(16, dtype=ht.float32, split=0).reshape((4, 4))
+    res = ht.where(cond, x, y)
+    np_res = np.where(cond.numpy(), x.numpy(), y.numpy())
+    assert res.split == 0
+    assert res.numpy().tolist() == np_res.tolist()
+
 @pytest.mark.parametrize("split", [None, 0])
 def test_where_preserves_sign_of_zero(split):
     cond = ht.array([False, True, False, True], split=split)
