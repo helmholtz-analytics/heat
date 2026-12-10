@@ -200,8 +200,17 @@ def where(
         # Each branch is selected with torch.where, not multiplied by the condition:
         # 0 * nan and 0 * inf are nan, so a nan or inf in the branch that is not
         # selected would otherwise leak into the result.
-        x_part = _operations.__binary_op(_select_where_true, cond, x)
-        y_part = _operations.__binary_op(_select_where_false, cond, y)
+        # The result dtype is the one of the former cond * x + (cond == 0) * y. The truth
+        # value of cond is taken once, and cond and both branches are cast to the result
+        # dtype first, so that no per-branch promotion can turn a non-zero cond into zero.
+        dtype = _where_result_type(cond, x, y)
+        mask = (cond != 0).astype(dtype)
+        x = _as_dtype(x, dtype, cond)
+        y = _as_dtype(y, dtype, cond)
+        # the branch that is not selected is filled with -0, so that adding the two parts
+        # returns the selected value exactly, including the sign of a selected zero
+        x_part = _operations.__binary_op(_select_where_true, mask, x)
+        y_part = _operations.__binary_op(_select_where_false, mask, y)
         return x_part + y_part
 
     # where(cond) "indices only" branch
@@ -215,11 +224,40 @@ def where(
         )
 
 
+def _where_result_type(
+    cond: DNDarray, x: int | float | DNDarray, y: int | float | DNDarray
+) -> type[types.datatype]:
+    """Return the result dtype of ``where(cond, x, y)``, i.e. the one of ``cond * x + (cond == 0) * y``."""
+
+    def _part(values: int | float | DNDarray) -> torch.Tensor:
+        # empty placeholder with the dtype and the dimensionality of cond * values
+        ndim = max(cond.ndim, values.ndim if isinstance(values, DNDarray) else 0)
+        dtype = types.result_type(cond, values).torch_type()
+        return torch.empty((0,) * min(ndim, 1), dtype=dtype)
+
+    return types.result_type(_part(x), _part(y))
+
+
+def _as_dtype(
+    values: int | float | DNDarray, dtype: type[types.datatype], cond: DNDarray
+) -> DNDarray:
+    """Return ``values`` as a DNDarray of type ``dtype``."""
+    if isinstance(values, DNDarray):
+        return values.astype(dtype)
+    return factories.array(values, dtype=dtype, device=cond.device, comm=cond.comm)
+
+
+def _fill_value(dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Return -0 for floating point and complex dtypes, 0 otherwise, as a 0-d tensor."""
+    zero = torch.zeros((), dtype=dtype, device=device)
+    return -zero if (dtype.is_floating_point or dtype.is_complex) else zero
+
+
 def _select_where_true(cond: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-    """Return ``values`` where ``cond`` is non-zero and 0 elsewhere, without arithmetic on ``values``."""
-    return torch.where(cond != 0, values, torch.zeros((), dtype=values.dtype, device=values.device))
+    """Return ``values`` where ``cond`` is non-zero and -0 elsewhere, without arithmetic on ``values``."""
+    return torch.where(cond != 0, values, _fill_value(values.dtype, values.device))
 
 
 def _select_where_false(cond: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-    """Return ``values`` where ``cond`` is zero and 0 elsewhere, without arithmetic on ``values``."""
-    return torch.where(cond == 0, values, torch.zeros((), dtype=values.dtype, device=values.device))
+    """Return ``values`` where ``cond`` is zero and -0 elsewhere, without arithmetic on ``values``."""
+    return torch.where(cond == 0, values, _fill_value(values.dtype, values.device))

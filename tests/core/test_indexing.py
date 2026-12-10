@@ -119,6 +119,33 @@ def test_where_nan_inf_not_selected(split):
         np.testing.assert_allclose(ht_res.numpy(), np_res, equal_nan=True)
 
 
+def test_where_narrow_cond_not_cast_per_branch():
+    # a non-zero 0-d condition must stay non-zero even if a branch has a narrower dtype
+    cond = ht.array(1e-30, dtype=ht.float32)  # non-zero in float32, zero in float16
+    x = ht.array([1.0], dtype=ht.float32)
+    y = ht.array([3.0], dtype=ht.float16)
+    res = ht.where(cond, x, y)
+    assert res.dtype == ht.float32
+    assert res.numpy().tolist() == [1.0]
+    res = ht.where(cond, x, ht.array([float("nan")], dtype=ht.float16))
+    assert res.numpy().tolist() == [1.0]
+    # a 0-d branch must not be cast to bool by a dimensioned boolean condition
+    res = ht.where(ht.array([True, False]), ht.array(2.5), ht.array([-1.0, -2.0]))
+    assert res.dtype == ht.float32
+    assert res.numpy().tolist() == [2.5, -2.0]
+
+
+@pytest.mark.parametrize("split", [None, 0])
+def test_where_preserves_sign_of_zero(split):
+    cond = ht.array([False, True, False, True], split=split)
+    x = ht.array([-1.0, -0.0, 2.0, 0.0], split=split)
+    y = ht.array([-0.0, 5.0, 0.0, 7.0], split=split)
+    res = ht.where(cond, x, y).numpy()
+    np_res = np.where(cond.numpy(), x.numpy(), y.numpy())
+    assert res.tolist() == np_res.tolist()
+    assert np.signbit(res).tolist() == np.signbit(np_res).tolist() == [True, True, False, False]
+
+
 class TestIndexing(TestCase):
     def test_nonzero_special_cases(self):
         # edge case: single non-zero element
