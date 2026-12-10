@@ -241,10 +241,12 @@ def _where_result_type(
 def _as_dtype(
     values: int | float | DNDarray, dtype: type[types.datatype], cond: DNDarray
 ) -> DNDarray:
-    """Return ``values`` as a DNDarray of type ``dtype``."""
-    if isinstance(values, DNDarray):
-        return values.astype(dtype)
-    return factories.array(values, dtype=dtype, device=cond.device, comm=cond.comm)
+    """Return ``values`` as a DNDarray of type ``dtype`` (float32/complex64 on MPS for 64-bit types)."""
+    if not isinstance(values, DNDarray):
+        # build the scalar with its own dtype first, then cast the tensor: constructing it directly
+        # as ``dtype`` rejects out-of-range values and bypasses the MPS fallback of ``astype``
+        values = factories.array(values, device=cond.device, comm=cond.comm)
+    return values.astype(dtype)
 
 
 def _fill_value(dtype: torch.dtype, device: torch.device) -> torch.Tensor:

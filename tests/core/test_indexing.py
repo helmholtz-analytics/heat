@@ -103,7 +103,9 @@ def test_where_against_numpy(split):
 @pytest.mark.parametrize('split', [None, 0, 1])
 def test_where_nan_inf_not_selected(split):
     # nan or inf in the branch that is not selected must not leak into the result
-    a = np.array([[-1.0, 0.0, 1.0], [np.e, 10.0, -5.0], [4.0, -0.5, 2.0], [0.0, 3.0, -2.0]])
+    a = np.array(
+        [[-1.0, 0.0, 1.0], [np.e, 10.0, -5.0], [4.0, -0.5, 2.0], [0.0, 3.0, -2.0]], dtype=np.float32
+    )
     x = ht.array(a, split=split)
     with np.errstate(all="ignore"):
         cases = [
@@ -134,6 +136,18 @@ def test_where_narrow_cond_not_cast_per_branch():
     assert res.dtype == ht.float32
     assert res.numpy().tolist() == [2.5, -2.0]
 
+
+
+def test_where_scalar_branch_cast_like_tensor():
+    # a scalar branch is cast like a tensor: no error for values out of range of the result dtype
+    res = ht.where(ht.array([1], dtype=ht.int8), ht.array([7], dtype=ht.int8), 1000)
+    assert res.dtype == ht.int8
+    assert res.numpy().tolist() == [7]
+    # float64 result falls back to float32 on MPS instead of failing
+    cond = ht.array([True, False])
+    res = ht.where(cond, ht.array([1, 2], dtype=ht.int64), 0.0)
+    assert res.dtype == (ht.float32 if cond.larray.is_mps else ht.float64)
+    assert res.numpy().tolist() == [1.0, 0.0]
 
 @pytest.mark.parametrize("split", [None, 0])
 def test_where_preserves_sign_of_zero(split):
