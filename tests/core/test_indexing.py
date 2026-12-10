@@ -149,6 +149,21 @@ def test_where_scalar_branch_cast_like_tensor():
     assert res.dtype == (ht.float32 if cond.larray.is_mps else ht.float64)
     assert res.numpy().tolist() == [1.0, 0.0]
 
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+def test_where_dtype_inference_ignores_torch_default_device():
+    # CPU arrays must not fail because torch's default device is MPS (no float64 there)
+    cond = ht.array([True, False], device="cpu")
+    x = ht.array([1.0, 2.0], dtype=ht.float64, device="cpu")
+    y = ht.array([3.0, 4.0], dtype=ht.float64, device="cpu")
+    torch.set_default_device("mps")
+    try:
+        res = ht.where(cond, x, y)
+    finally:
+        torch.set_default_device(None)
+    assert res.dtype == ht.float64
+    assert res.numpy().tolist() == [1.0, 4.0]
+
 @pytest.mark.parametrize("split", [None, 0])
 def test_where_preserves_sign_of_zero(split):
     cond = ht.array([False, True, False, True], split=split)

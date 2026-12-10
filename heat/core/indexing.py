@@ -230,10 +230,11 @@ def _where_result_type(
     """Return the result dtype of ``where(cond, x, y)``, i.e. the one of ``cond * x + (cond == 0) * y``."""
 
     def _part(values: int | float | DNDarray) -> torch.Tensor:
-        # empty placeholder with the dtype and the dimensionality of cond * values
+        # empty placeholder with the dtype and the dimensionality of cond * values; always on CPU,
+        # so that the inference does not depend on torch's default device (MPS has no float64)
         ndim = max(cond.ndim, values.ndim if isinstance(values, DNDarray) else 0)
         dtype = types.result_type(cond, values).torch_type()
-        return torch.empty((0,) * min(ndim, 1), dtype=dtype)
+        return torch.empty((0,) * min(ndim, 1), dtype=dtype, device="cpu")
 
     return types.result_type(_part(x), _part(y))
 
