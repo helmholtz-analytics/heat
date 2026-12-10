@@ -29,7 +29,7 @@ class DataParallel(tnn.Module):
     optimizer that does not deal exactly with the set of model's parameters. For the given model both the
     ``__init__()`` and ``forward()`` functions must be defined in the class defining the network.
 
-    An example of this is shown in `examples/mnist.py <https://github.com/helmholtz-analytics/heat/blob/504-docstring-formatting/examples/nn/mnist.py>`_.
+    An example of this is shown in `examples/mnist.py <https://github.com/helmholtz-analytics/heat/blob/main/examples/nn/mnist.py>`_.
 
     It is highly recommended that a HeAT DataLoader is used, see :func:`ht.utils.data.DataLoader <heat.utils.data.datatools.DataLoader>`.
     The default communications scheme for this is blocking. The blocking scheme will average the model parameters during
