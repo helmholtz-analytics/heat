@@ -989,6 +989,31 @@ class TestStatistics(TestCase):
             self.assertTrue(ht.allclose(ht.mean(iris), 3.46366666666667))
             self.assertTrue(ht.allclose(ht.mean(iris, axis=0), ax0))
 
+    def test_mean_var_precision(self):
+        # the distributed merge of means and the non-distributed var must not reduce float64
+        # (or complex) data in float32
+        if self.is_mps:
+            self.skipTest("float64 and complex are not supported on MPS")
+        size = ht.MPI_WORLD.size
+        data = 1e8 + np.tile([1.0, 1.25], 2 * size).reshape(-1, 2)
+        for split in (None, 0, 1):
+            x = ht.array(data, split=split)
+            for axis in (None, 0, 1):
+                m = ht.mean(x, axis=axis)
+                self.assertEqual(m.dtype, ht.float64)
+                np.testing.assert_allclose(m.numpy(), np.mean(data, axis=axis), rtol=1e-15)
+            v = ht.var(x)
+            self.assertEqual(v.dtype, ht.float64)
+            np.testing.assert_allclose(v.item(), np.var(data), rtol=1e-6)
+        for dtype in (np.complex64, np.complex128):
+            cdata = (np.arange(4 * size) + 1j * np.arange(4 * size)[::-1]).astype(dtype)
+            cdata = cdata.reshape(-1, 2)
+            for split in (None, 0, 1):
+                x = ht.array(cdata, split=split)
+                for axis in (None, 0, 1):
+                    m = ht.mean(x, axis=axis)
+                    np.testing.assert_allclose(m.numpy(), np.mean(cdata, axis=axis), rtol=1e-6)
+
     def test_min(self):
         data = [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]
 
@@ -1487,11 +1512,12 @@ class TestStatistics(TestCase):
     def test_std(self):
         # test basics
         a = ht.arange(1, 5)
-        self.assertAlmostEqual(a.std(), 1.118034)
+        # std returns a Python float on CPU and a 0-d DNDarray on GPU; compare as float
+        self.assertAlmostEqual(float(a.std()), 1.118034)
         if self.is_mps:
-            self.assertAlmostEqual(a.std(bessel=True).item(), 1.2909944, places=5)
+            self.assertAlmostEqual(float(a.std(bessel=True)), 1.2909944, places=5)
         else:
-            self.assertAlmostEqual(a.std(bessel=True), 1.2909944)
+            self.assertAlmostEqual(float(a.std(bessel=True)), 1.2909944)
 
         # test raises
         x = ht.zeros((2, 3, 4))
