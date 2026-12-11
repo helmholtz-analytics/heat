@@ -3,6 +3,22 @@ allowed_patterns:
 - 'uses: [A-Za-z0-9-\/]+@[\w\d]+'
 
 fileignoreconfig:
-- filename: CHANGELOG.md
-  checksum: 48612f941de9e1dc20830b1251f8ef0166b39d5bad1da3bb91d504ec42068266
+- filename: doc/source/tutorials/notebooks/Linear_algebra.ipynb
+  checksum: 22dfeb7417f0a0516acc24c7abfc01f3eb3716272edae120c6635af10c17e81e
+- filename: doc/source/tutorials/notebooks/setup/setup_jsc.ipynb
+  checksum: 95dc20c9a763cba1eaf77f6242c605d4d9969b88d27368a9109d3d600fdace78
+- filename: doc/source/tutorials/notebooks/setup/setup_haicore.ipynb
+  checksum: 72fc41f4ed8f6322179a6df97d05ff10a607db8fa9c6582ff8f7d161ed1c5be3
+- filename: doc/source/tutorials/notebooks/DMD.ipynb
+  checksum: ecdcc845828cd7ecedb6b6496004330529f9864ce8eb864f8234773951608bfb
+- filename: doc/source/tutorials/notebooks/Internals.ipynb
+  checksum: b645f2418a787776ad91a16f57dd8faecc989ae1b14b071497da02bbcd01483b
+- filename: doc/source/tutorials/notebooks/setup/setup_local.ipynb
+  checksum: c479600d44e74a73214026caf0217ecad2d09f1623d075ac76cb349f24070163
+- filename: doc/source/tutorials/notebooks/Loading_preprocessing.ipynb
+  checksum: 4e27999e804d1dc1049d697002fa1ecf1ebfd5d00a1bc285f534a51715392e51
+- filename: doc/source/tutorials/notebooks/Distributed_data_loading.ipynb
+  checksum: 29376d03d0ea7a5aeb620883f1c75adcff4c946769821290198a35abc37eff58
+- filename: doc/source/tutorials/notebooks/Basics.ipynb
+  checksum: a356fe5673bf5fdb9d4c843dc8a1611a73173969e1a68bc2527dcd7b035f281e
 version: "1.0"
