@@ -1512,11 +1512,12 @@ class TestStatistics(TestCase):
     def test_std(self):
         # test basics
         a = ht.arange(1, 5)
-        self.assertAlmostEqual(a.std(), 1.118034)
+        # std returns a Python float on CPU and a 0-d DNDarray on GPU; compare as float
+        self.assertAlmostEqual(float(a.std()), 1.118034)
         if self.is_mps:
-            self.assertAlmostEqual(a.std(bessel=True).item(), 1.2909944, places=5)
+            self.assertAlmostEqual(float(a.std(bessel=True)), 1.2909944, places=5)
         else:
-            self.assertAlmostEqual(a.std(bessel=True), 1.2909944)
+            self.assertAlmostEqual(float(a.std(bessel=True)), 1.2909944)
 
         # test raises
         x = ht.zeros((2, 3, 4))
