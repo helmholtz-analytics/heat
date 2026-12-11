@@ -462,7 +462,7 @@ def __reduce_op(
 
     # max/min have no neutral element: reducing a zero-length dimension into a non-empty
     # result has no answer, as in numpy. Decided on the global shape, so all processes agree.
-    if partial_op.__name__ in ("local_max", "local_min") and x.gnumel == 0:
+    if partial_op.__name__ in ("local_max", "local_min") and 0 in x.gshape:
         reduced = range(x.ndim) if axis is None else axis
         result_size = math.prod(x.gshape[d] for d in range(x.ndim) if d not in reduced)
         if result_size > 0:
