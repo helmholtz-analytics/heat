@@ -1,12 +1,12 @@
 name: "Auto-label PRs Backport"
 on:
   pull_request_target:
-    types: opened
-    branches: main
+    types: [opened]
+    branches: [main]
 
 permissions:
   pull-requests: write
-  contents: read
+  contents: none
 
 jobs:
   label:
@@ -16,7 +16,7 @@ jobs:
         uses: actions/github-script@v9
         with:
           script: |
-            github.rest.issues.addLabels({
+            await github.rest.issues.addLabels({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: context.issue.number,
