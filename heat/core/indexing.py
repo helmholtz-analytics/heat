@@ -10,6 +10,7 @@ from . import factories
 from .sanitation import sanitize_in
 from . import types
 from . import manipulations
+from . import _operations
 
 __all__ = ["nonzero", "where"]
 
@@ -195,12 +196,26 @@ def where(
             raise NotImplementedError("binary op not implemented for different split axes")
 
     if isinstance(x, (DNDarray, int, float)) and isinstance(y, (DNDarray, int, float)):
-        # Simple elementwise selection using arithmetic:
-        # cond == 0 -> take y, cond == 1 -> take x
-        for var in [x, y]:
-            if isinstance(var, int):
-                var = float(var)
-        return cond.dtype(cond == 0) * y + cond * x
+        # Elementwise selection: cond != 0 -> take x, cond == 0 -> take y.
+        # Each branch is selected with torch.where, not multiplied by the condition:
+        # 0 * nan and 0 * inf are nan, so a nan or inf in the branch that is not
+        # selected would otherwise leak into the result.
+        # The result dtype is the one of the former cond * x + (cond == 0) * y. The truth
+        # value of cond is taken once, and cond and both branches are cast to the result
+        # dtype first, so that no per-branch promotion can turn a non-zero cond into zero.
+        dtype = _where_result_type(cond, x, y)
+        mask = (cond != 0).astype(dtype)
+        # the branch that is not selected is filled with -0, so that adding the two parts
+        # returns the selected value exactly, including the sign of a selected zero.
+        # Each branch is converted inside its own selection, so that a converted copy is
+        # freed before the next one is made, and the mask is freed before the addition:
+        # this keeps the peak memory below that of the former expression.
+        x_part = _operations.__binary_op(_select_where_true, mask, _as_dtype(x, dtype, cond))
+        y_part = _operations.__binary_op(_select_where_false, mask, _as_dtype(y, dtype, cond))
+        del mask
+        # y term first, as in the former (cond == 0) * y + cond * x: the first operand takes
+        # precedence for the distribution of the result
+        return y_part + x_part
 
     # where(cond) "indices only" branch
     elif x is None and y is None:  # delegate to nonzero(cond)
@@ -211,3 +226,54 @@ def where(
             "either both or neither x and y must be given and both must be "
             f"DNDarrays or numerical scalars (got {type(x)}, {type(y)})"
         )
+
+
+def _where_result_type(
+    cond: DNDarray, x: int | float | DNDarray, y: int | float | DNDarray
+) -> type[types.datatype]:
+    """Return the result dtype of ``where(cond, x, y)``, i.e. the one of ``cond * x + (cond == 0) * y``."""
+
+    def _part(values: int | float | DNDarray) -> torch.Tensor:
+        # empty placeholder with the dtype and the dimensionality of cond * values; always on CPU,
+        # so that the inference does not depend on torch's default device (MPS has no float64)
+        ndim = max(cond.ndim, values.ndim if isinstance(values, DNDarray) else 0)
+        dtype = types.result_type(cond, values).torch_type()
+        return torch.empty((0,) * min(ndim, 1), dtype=dtype, device="cpu")
+
+    return types.result_type(_part(x), _part(y))
+
+
+def _as_dtype(
+    values: int | float | DNDarray, dtype: type[types.datatype], cond: DNDarray
+) -> DNDarray:
+    """
+    Return ``values`` as a DNDarray of type ``dtype`` (float32/complex64 on MPS for 64-bit types).
+    ``values`` itself is returned, not a copy, if it already has that type.
+    """
+    if not isinstance(values, DNDarray):
+        # build the scalar with its own dtype first, then cast the tensor: constructing it directly
+        # as ``dtype`` rejects out-of-range values and bypasses the MPS fallback of ``astype``
+        values = factories.array(values, device=cond.device, comm=cond.comm)
+    if values.larray.is_mps:
+        # MPS has no 64-bit floating point types, ``astype`` falls back to their 32-bit counterparts
+        dtype = {types.float64: types.float32, types.complex128: types.complex64}.get(dtype, dtype)
+    if values.dtype == dtype:
+        # no conversion needed: do not copy a possibly large branch
+        return values
+    return values.astype(dtype)
+
+
+def _fill_value(dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Return -0 for floating point and complex dtypes, 0 otherwise, as a 0-d tensor."""
+    zero = torch.zeros((), dtype=dtype, device=device)
+    return -zero if (dtype.is_floating_point or dtype.is_complex) else zero
+
+
+def _select_where_true(cond: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """Return ``values`` where ``cond`` is non-zero and -0 elsewhere, without arithmetic on ``values``."""
+    return torch.where(cond != 0, values, _fill_value(values.dtype, values.device))
+
+
+def _select_where_false(cond: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """Return ``values`` where ``cond`` is zero and -0 elsewhere, without arithmetic on ``values``."""
+    return torch.where(cond == 0, values, _fill_value(values.dtype, values.device))
