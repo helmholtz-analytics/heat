@@ -1014,6 +1014,17 @@ class TestStatistics(TestCase):
                         self.assertEqual(res.shape, np.shape(expected))
                         np.testing.assert_array_equal(res.numpy(), expected)
 
+        # reducing a zero-length dimension into a non-empty result has no answer (as in numpy),
+        # while an empty local chunk along a non-reduced dimension still gives an empty result
+        for split in (None, 0, 1):
+            x = ht.zeros((0, size + 2), split=split)
+            for ht_func in (ht.max, ht.min):
+                with self.assertRaises(ValueError):
+                    ht_func(x, axis=0)
+                with self.assertRaises(ValueError):
+                    ht_func(x)
+                self.assertEqual(ht_func(x, axis=1).shape, (0,))
+
     def test_min(self):
         data = [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]
 

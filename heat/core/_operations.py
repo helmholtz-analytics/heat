@@ -1,5 +1,6 @@
 """Generalized operations for DNDarray"""
 
+import math
 import builtins
 import numpy as np
 import torch
@@ -459,6 +460,17 @@ def __reduce_op(
     split = x.split
     balanced = x.balanced
 
+    # max/min have no neutral element: reducing a zero-length dimension into a non-empty
+    # result has no answer, as in numpy. Decided on the global shape, so all processes agree.
+    if partial_op.__name__ in ("local_max", "local_min") and x.gnumel == 0:
+        reduced = range(x.ndim) if axis is None else axis
+        result_size = math.prod(x.gshape[d] for d in range(x.ndim) if d not in reduced)
+        if result_size > 0:
+            raise ValueError(
+                f"zero-size array to reduction operation {partial_op.__name__[6:]} "
+                "which has no identity"
+            )
+
     # if local tensor is empty, replace it with the identity element
     if x.is_distributed() and 0 in x.lshape and (axis is None or split in axis):
         if neutral is None:
@@ -487,8 +499,8 @@ def __reduce_op(
         for dim in axis:
             if partial.shape.numel() == 0 and partial_op.__name__ in ("local_max", "local_min"):
                 # max/min have no neutral element, so an empty local chunk cannot be
-                # reduced. Its result is still empty, but the reduced dimension must
-                # have size 1 like on the other processes.
+                # reduced. Its result is still empty (checked above), but the reduced
+                # dimension must have size 1 like on the other processes.
                 partial = partial.new_empty(partial.shape[:dim] + (1,) + partial.shape[dim + 1 :])
             else:
                 partial = partial_op(partial, dim=dim, keepdim=True)
