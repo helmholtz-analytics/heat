@@ -989,6 +989,42 @@ class TestStatistics(TestCase):
             self.assertTrue(ht.allclose(ht.mean(iris), 3.46366666666667))
             self.assertTrue(ht.allclose(ht.mean(iris, axis=0), ax0))
 
+    def test_max_min_nan(self):
+        # NaNs must propagate through distributed max/min like in numpy, no matter
+        # on which process they sit (MPI.MAX/MPI.MIN alone drop them)
+        size = ht.MPI_WORLD.size
+        dtypes = (np.float32,) if self.is_mps else (np.float32, np.float64)
+        for dtype in dtypes:
+            data = np.arange((3 * size + 1) * 4, dtype=dtype).reshape(3 * size + 1, 4)
+            data[1, 1] = np.nan
+            data[-1, 2] = np.nan
+            data[size, 3] = np.nan
+            for split in (None, 0, 1):
+                x = ht.array(data, split=split)
+                for ht_func, np_func in ((ht.max, np.max), (ht.min, np.min)):
+                    for axis, keepdims in (
+                        (None, False),
+                        (0, False),
+                        (1, False),
+                        (0, True),
+                        (1, True),
+                    ):
+                        res = ht_func(x, axis=axis, keepdims=keepdims)
+                        expected = np_func(data, axis=axis, keepdims=keepdims)
+                        self.assertEqual(res.shape, np.shape(expected))
+                        np.testing.assert_array_equal(res.numpy(), expected)
+
+        # reducing a zero-length dimension into a non-empty result has no answer (as in numpy),
+        # while an empty local chunk along a non-reduced dimension still gives an empty result
+        for split in (None, 0, 1):
+            x = ht.zeros((0, size + 2), split=split)
+            for ht_func in (ht.max, ht.min):
+                with self.assertRaises(ValueError):
+                    ht_func(x, axis=0)
+                with self.assertRaises(ValueError):
+                    ht_func(x)
+                self.assertEqual(ht_func(x, axis=1).shape, (0,))
+
     def test_min(self):
         data = [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]
 
