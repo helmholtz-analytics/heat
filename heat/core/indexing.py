@@ -211,6 +211,9 @@ def where(
         # returns the selected value exactly, including the sign of a selected zero
         x_part = _operations.__binary_op(_select_where_true, mask, x)
         y_part = _operations.__binary_op(_select_where_false, mask, y)
+        # free the mask and any converted branches before the addition, to keep the peak
+        # memory at the level of the former expression
+        del mask, x, y
         # y term first, as in the former (cond == 0) * y + cond * x: the first operand takes
         # precedence for the distribution of the result
         return y_part + x_part
