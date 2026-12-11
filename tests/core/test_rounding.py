@@ -332,6 +332,49 @@ class TestRounding(TestCase):
             self.assertEqual(float64_round_distrbd.dtype, ht.float64)
             self.assert_array_equal(float64_round_distrbd, comparison)
 
+    def test_round_decimals(self):
+        # rounding to decimals must match numpy and must not modify the input
+        data = np.array([[1.234, -2.345, 3.456], [-4.567, 5.678, 66.789], [-0.051, 0.049, 0.0]])
+        dtypes = [ht.float32] if self.is_mps else [ht.float32, ht.float64]
+        for dtype in dtypes:
+            for split in [None, 0, 1]:
+                for decimals in [1, 2, -1]:
+                    x = ht.array(data, dtype=dtype, split=split)
+                    x_before = x.copy()
+                    rounded = ht.round(x, decimals)
+                    self.assertTrue(ht.equal(x, x_before))
+                    self.assertEqual(rounded.dtype, dtype)
+                    self.assertEqual(rounded.split, split)
+                    expected = np.round(x_before.numpy(), decimals)
+                    self.assertTrue(np.allclose(rounded.numpy(), expected, atol=1e-5))
+
+                    # method form, and repeated calls give the same result
+                    self.assertTrue(ht.equal(x.round(decimals), rounded))
+                    self.assertTrue(ht.equal(x, x_before))
+
+                    # output buffer
+                    out = ht.empty_like(x)
+                    ht.round(x, decimals, out=out)
+                    self.assertTrue(ht.equal(out, rounded))
+                    self.assertTrue(ht.equal(x, x_before))
+
+    def test_round_scaled_matches_torch_decimals(self):
+        # the fallback ht.round uses on MPS (where older torch has no decimals kernel) must give the
+        # same result as torch.round(..., decimals=...) and must not modify its input
+        round_scaled = getattr(ht.core.rounding, "__round_scaled")
+        data = torch.tensor(
+            [[1.234, -2.345, 3.456], [-4.567, 5.678, 66.789], [-0.051, 0.049, 1250.0]],
+            dtype=torch.float32,
+        )
+        before = data.clone()
+        for decimals in [1, 2, 3, -1, -2]:
+            expected = torch.round(data, decimals=decimals)
+            self.assertTrue(torch.allclose(round_scaled(data, decimals), expected, atol=1e-5))
+            out = torch.empty_like(data)
+            self.assertIs(round_scaled(data, decimals, out=out), out)
+            self.assertTrue(torch.allclose(out, expected, atol=1e-5))
+            self.assertTrue(torch.equal(data, before))
+
     def test_sgn(self):
         # floats
         a = ht.array([-1, -0.5, 0, 0.5, 1])
