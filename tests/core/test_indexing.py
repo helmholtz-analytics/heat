@@ -118,7 +118,8 @@ def test_where_nan_inf_not_selected(split):
     for ht_res, np_res in cases:
         assert ht_res.split == split
         assert ht_res.shape == np_res.shape
-        np.testing.assert_allclose(ht_res.numpy(), np_res, equal_nan=True)
+        # float32 math on GPUs may differ from NumPy by a few ulps, e.g. log(e) = 0.99999988
+        np.testing.assert_allclose(ht_res.numpy(), np_res, rtol=1e-6, equal_nan=True)
 
 
 def test_where_narrow_cond_not_cast_per_branch():
