@@ -28,7 +28,7 @@ A `DNDarray` wraps a process-local `torch.Tensor` (`larray`) together with globa
 5. **Constructing outputs:**
    - `DNDarray(local_tensor, gshape=..., dtype=..., split=..., device=..., comm=..., balanced=...)`: use when `gshape`, `split`, and `balanced` are already known locally (zero MPI).
    - `factories.array(local_tensor, is_split=axis, device=..., comm=...)`: use when `gshape` and `balanced` must be inferred across `comm`.
-   - `factories.zeros_like(a)` / `empty_like(a)` always allocate a **balanced** `DNDarray`, so their `lshape` differs from `a.lshape` whenever `a.balanced` is `False`.
+   - `factories.zeros_like(a)` / `empty_like(a)` ignore `a.comm` and use the default communicator unless `comm` is passed. They always allocate a **balanced** `DNDarray` on that communicator. Pass `comm=a.comm` when the result must match `a`'s communicator. When both arrays use the same communicator and `a.balanced` is `False`, at least one rank has an `lshape` that differs from `a.lshape`.
 
 ---
 
