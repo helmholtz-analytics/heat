@@ -205,15 +205,14 @@ def where(
         # dtype first, so that no per-branch promotion can turn a non-zero cond into zero.
         dtype = _where_result_type(cond, x, y)
         mask = (cond != 0).astype(dtype)
-        x = _as_dtype(x, dtype, cond)
-        y = _as_dtype(y, dtype, cond)
         # the branch that is not selected is filled with -0, so that adding the two parts
-        # returns the selected value exactly, including the sign of a selected zero
-        x_part = _operations.__binary_op(_select_where_true, mask, x)
-        y_part = _operations.__binary_op(_select_where_false, mask, y)
-        # free the mask and any converted branches before the addition, to keep the peak
-        # memory at the level of the former expression
-        del mask, x, y
+        # returns the selected value exactly, including the sign of a selected zero.
+        # Each branch is converted inside its own selection, so that a converted copy is
+        # freed before the next one is made, and the mask is freed before the addition:
+        # this keeps the peak memory below that of the former expression.
+        x_part = _operations.__binary_op(_select_where_true, mask, _as_dtype(x, dtype, cond))
+        y_part = _operations.__binary_op(_select_where_false, mask, _as_dtype(y, dtype, cond))
+        del mask
         # y term first, as in the former (cond == 0) * y + cond * x: the first operand takes
         # precedence for the distribution of the result
         return y_part + x_part
