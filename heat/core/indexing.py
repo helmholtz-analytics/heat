@@ -244,11 +244,20 @@ def _where_result_type(
 def _as_dtype(
     values: int | float | DNDarray, dtype: type[types.datatype], cond: DNDarray
 ) -> DNDarray:
-    """Return ``values`` as a DNDarray of type ``dtype`` (float32/complex64 on MPS for 64-bit types)."""
+    """
+    Return ``values`` as a DNDarray of type ``dtype`` (float32/complex64 on MPS for 64-bit types).
+    ``values`` itself is returned, not a copy, if it already has that type.
+    """
     if not isinstance(values, DNDarray):
         # build the scalar with its own dtype first, then cast the tensor: constructing it directly
         # as ``dtype`` rejects out-of-range values and bypasses the MPS fallback of ``astype``
         values = factories.array(values, device=cond.device, comm=cond.comm)
+    if values.larray.is_mps:
+        # MPS has no 64-bit floating point types, ``astype`` falls back to their 32-bit counterparts
+        dtype = {types.float64: types.float32, types.complex128: types.complex64}.get(dtype, dtype)
+    if values.dtype == dtype:
+        # no conversion needed: do not copy a possibly large branch
+        return values
     return values.astype(dtype)
 
 

@@ -186,6 +186,28 @@ def test_where_preserves_sign_of_zero(split):
     assert np.signbit(res).tolist() == np.signbit(np_res).tolist() == [True, True, False, False]
 
 
+@pytest.mark.parametrize("split", [None, 0])
+def test_where_does_not_copy_branches_of_result_dtype(split):
+    # a branch that already has the result dtype is used as is, not copied
+    x = ht.array([1.0, 2.0, 3.0], dtype=ht.float32, split=split)
+    assert ht.core.indexing._as_dtype(x, ht.float32, x) is x
+    y = ht.array([1, 2, 3], dtype=ht.int32, split=split)
+    y_cast = ht.core.indexing._as_dtype(y, ht.float32, x)
+    assert y_cast is not y
+    assert y_cast.dtype == ht.float32
+    assert y.dtype == ht.int32
+    # float64 is float32 on MPS: an MPS float32 branch needs no conversion either
+    if x.larray.is_mps:
+        assert ht.core.indexing._as_dtype(x, ht.float64, x) is x
+    # where itself leaves its inputs unchanged
+    cond = ht.array([True, False, True], split=split)
+    res = ht.where(cond, x, y)
+    assert res.dtype == ht.float32
+    assert res.numpy().tolist() == [1.0, 2.0, 3.0]
+    assert x.numpy().tolist() == [1.0, 2.0, 3.0]
+    assert y.numpy().tolist() == [1, 2, 3]
+
+
 class TestIndexing(TestCase):
     def test_nonzero_special_cases(self):
         # edge case: single non-zero element
