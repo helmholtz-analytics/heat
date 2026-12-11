@@ -485,9 +485,12 @@ def __reduce_op(
     else:
         output_shape = x.gshape
         for dim in axis:
-            if not (
-                partial.shape.numel() == 0 and partial_op.__name__ in ("local_max", "local_min")
-            ):  # no neutral element for max/min
+            if partial.shape.numel() == 0 and partial_op.__name__ in ("local_max", "local_min"):
+                # max/min have no neutral element, so an empty local chunk cannot be
+                # reduced. Its result is still empty, but the reduced dimension must
+                # have size 1 like on the other processes.
+                partial = partial.new_empty(partial.shape[:dim] + (1,) + partial.shape[dim + 1 :])
+            else:
                 partial = partial_op(partial, dim=dim, keepdim=True)
             output_shape = output_shape[:dim] + (1,) + output_shape[dim + 1 :]
         if not keepdims and len(partial.shape) != 1:
