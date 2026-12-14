@@ -321,20 +321,36 @@ def propagate_failure(
     Raises
     ------
     BaseException
-        Whatever the failing process caught, on every process.
+        The original exception on the reporting rank, and a copy or a diagnostic on peers.
     """
     failed = comm.allreduce(failed, op=MPI.MAX)
     if not failed:
         return
-    if failed - 1 == comm.rank:
-        # the failing process always passes the error it caught
+    root = failed - 1
+    if comm.rank == root:
         assert error is not None
-        comm.bcast(error, root=failed - 1)
+        if comm.size > 1:
+            try:
+                diagnostic = f"{type(error).__name__}: {error}"
+            except Exception:  # noqa: BLE001
+                diagnostic = type(error).__name__
+            try:
+                payload = MPI.pickle.dumps(error)
+            except Exception:  # noqa: BLE001
+                payload = None
+            comm.bcast((payload, diagnostic), root=root)
         raise error
-    error = comm.bcast(error, root=failed - 1)
-    error.args = (f"raised by process rank {failed - 1}", *error.args)
-    # raise the same error but without the traceback, which is on a different process
-    raise error from None
+
+    payload, diagnostic = comm.bcast(None, root=root)
+    if payload is not None:
+        try:
+            remote_error = MPI.pickle.loads(payload)
+            remote_error.args = (f"raised by process rank {root}", *remote_error.args)
+        except Exception:  # noqa: BLE001
+            pass
+        else:
+            raise remote_error from None
+    raise RuntimeError(f"raised by process rank {root}: {diagnostic}") from None
 
 
 def split_file_indices(n_files: int, rank: int, size: int) -> Tuple[int, int]:
@@ -373,7 +389,7 @@ def load_from_folder(
     reader: Callable[[str], np.ndarray],
     format_name: str,
     dtype: Type[datatype],
-    split: int = 0,
+    split: Optional[int] = 0,
     device: Optional[Union[str, Device]] = None,
     comm: Optional[Communication] = None,
 ) -> DNDarray:
@@ -395,8 +411,9 @@ def load_from_folder(
         Human-readable name of the file format, used in error messages.
     dtype : datatype
         Data type of the resulting array.
-    split : int
-        Along which axis the loaded arrays should be concatenated.
+    split : int or None
+        Axis along which to concatenate the loaded arrays. Use ``None`` to flatten
+        when running on a single process.
     device : str or Device, optional
         The device id on which to place the data, defaults to the globally set default.
     comm : Communication, optional
@@ -412,7 +429,7 @@ def load_from_folder(
     TypeError
         If any of the input parameters are not of correct type.
     ValueError
-        If no matching files were found.
+        If no matching files were found or ``split`` is None on multiple processes.
     RuntimeError
         If there are more processes than files.
     """
@@ -422,18 +439,30 @@ def load_from_folder(
 
     array_comm = sanitize_comm(comm)
 
-    # sort, because os.listdir does not guarantee the same order on every process
-    file_list = sorted(file for file in os.listdir(path) if fnmatch.fnmatch(file, pattern))
-    n_files = len(file_list)
-    if n_files == 0:
-        raise ValueError(f"No {format_name} files were found")
-    if n_files < array_comm.size and array_comm.size > 1:
-        raise RuntimeError("Number of processes can't exceed number of files")
+    if split is None and array_comm.is_distributed():
+        raise ValueError("split=None is only supported on a single process")
 
-    idx, n_for_procs = split_file_indices(n_files, array_comm.rank, array_comm.size)
-    array_list = [reader(os.path.join(path, file)) for file in file_list[idx : idx + n_for_procs]]
+    def read_local() -> torch.Tensor:
+        # os.listdir does not guarantee the same order on every process
+        file_list = sorted(file for file in os.listdir(path) if fnmatch.fnmatch(file, pattern))
+        n_files = len(file_list)
+        if n_files == 0:
+            raise ValueError(f"No {format_name} files were found")
+        if n_files < array_comm.size:
+            raise RuntimeError("Number of processes can't exceed number of files")
 
-    larray = torch.from_numpy(np.concatenate(array_list, split))
+        idx, n_for_procs = split_file_indices(n_files, array_comm.rank, array_comm.size)
+        arrays = [reader(os.path.join(path, file)) for file in file_list[idx : idx + n_for_procs]]
+        return torch.from_numpy(np.concatenate(arrays, split))
+
+    larray = None
+    error = None
+    try:
+        larray = read_local()
+    except Exception as exc:  # noqa: BLE001
+        error = exc
+    propagate_failure(array_comm, array_comm.rank + 1 if error is not None else 0, error)
+    assert larray is not None
     return factories.array(
         larray,
         dtype=dtype,

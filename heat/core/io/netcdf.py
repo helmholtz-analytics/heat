@@ -19,7 +19,7 @@ from ..dndarray import DNDarray
 from ..stride_tricks import sanitize_axis
 from ..types import datatype
 from ._registry import register_format
-from .utils import propagate_failure, sanitize_extension, sanitize_write_mode, serialized_write
+from .utils import propagate_failure, sanitize_write_mode, serialized_write
 
 __all__ = ["supports_netcdf"]
 
@@ -109,8 +109,6 @@ if _AVAILABLE:
         ------
         TypeError
             If any of the input parameters are not of correct type.
-        ValueError
-            If ``path`` does not have a netCDF extension.
 
         See Also
         --------
@@ -142,7 +140,6 @@ if _AVAILABLE:
         if split is not None and not isinstance(split, int):
             raise TypeError(f"split must be None or int, not {type(split)}")
 
-        path = sanitize_extension(path, EXTENSIONS, "netcdf")
         # infer the canonical heat datatype
         dtype = types.canonical_heat_type(dtype)
         # determine the device and comm the data will be placed on
@@ -215,7 +212,7 @@ if _AVAILABLE:
         TypeError
             If any of the input parameters are not of correct type.
         ValueError
-            If ``path`` does not have a netCDF extension, the access mode is not understood, or
+            If the access mode is not understood or
             the number of dimension names does not match the number of dimensions.
 
         See Also
@@ -249,11 +246,10 @@ if _AVAILABLE:
                     type(dimension_names)
                 )
             )
-        elif not len(dimension_names) == len(data.shape):
+        if len(dimension_names) != data.ndim:
             raise ValueError(f"{len(dimension_names)} names given for {len(data.shape)} dimensions")
 
         # we only support a subset of possible modes
-        path = sanitize_extension(path, EXTENSIONS, "netcdf")
         sanitize_write_mode(mode)
 
         failed = 0

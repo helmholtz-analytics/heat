@@ -10,10 +10,11 @@ from __future__ import annotations
 import os
 import fnmatch
 import glob
+import math
 import operator
 import warnings
 from functools import reduce
-from typing import Any, Iterable, List, Optional, Tuple, Union
+from typing import Any, Iterable, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -28,7 +29,7 @@ from ..dndarray import DNDarray
 from ..stride_tricks import sanitize_axis
 from ..types import datatype
 from ._registry import register_format
-from .utils import compose_slices, sanitize_extension, sanitize_path
+from .utils import compose_slices, propagate_failure, sanitize_extension, sanitize_path
 
 __all__ = ["supports_zarr"]
 
@@ -159,10 +160,9 @@ if _AVAILABLE:
             raise TypeError(f"path must be str, not {type(path)}")
         if not isinstance(slices, (slice, Iterable)) and slices is not None:
             raise TypeError(f"Slices Argument must be slice, tuple or None and not {type(slices)}")
-        if isinstance(slices, Iterable):
-            for elem in slices:
-                if isinstance(elem, slice) or elem is None:
-                    continue
+        requested = list(slices) if isinstance(slices, Iterable) else [slices]
+        for elem in requested:
+            if not isinstance(elem, slice) and elem is not None:
                 raise TypeError(f"Tuple values of slices must be slice or None, not {type(elem)}")
 
         path = sanitize_extension(path, EXTENSIONS, "zarr")
@@ -291,10 +291,6 @@ if _AVAILABLE:
         arr = zarr.open_array(store=store_path, **kwargs)
         stored_shape: Tuple[int, ...] = arr.shape
 
-        requested: List[Optional[slice]] = (
-            [slices] if isinstance(slices, slice) or slices is None else list(slices)
-        )
-
         if len(stored_shape) < len(requested):
             raise ValueError(
                 f"slices Argument has more arguments than the length of the shape of the array. {len(stored_shape)} < {len(requested)}"
@@ -400,73 +396,54 @@ if _AVAILABLE:
 
         path = sanitize_extension(path, EXTENSIONS, "zarr")
 
-        if os.path.exists(path) and not overwrite:
-            raise RuntimeError("Given Path already exists.")
+        comm = dndarray.comm
+        axis = dndarray.split
+        rank = comm.rank
+        counts, offsets = dndarray.counts_displs() if axis is not None else ((), ())
 
-        if dndarray.comm.rank == 0:
-            if dndarray.split is None or dndarray.comm.size == 1:
-                chunks = None
-            else:
-                chunks = np.array(dndarray.gshape)
-                axis = dndarray.split
+        error = None
+        if rank == 0:
+            try:
+                if os.path.exists(path) and not overwrite:
+                    raise RuntimeError("Given Path already exists.")
 
-                if chunks[axis] % dndarray.comm.size != 0:
-                    chunks[axis] = 1
-                else:
-                    chunks[axis] //= dndarray.comm.size
+                zarr_create_kwargs = {
+                    "store": path,
+                    "shape": dndarray.gshape,
+                    "dtype": dndarray.dtype.char(),
+                    "overwrite": overwrite,
+                    **kwargs,
+                }
+                if axis is not None and comm.size > 1:
+                    # Every rank boundary must align with a chunk boundary. Otherwise,
+                    # parallel writes to the same chunk can overwrite each other.
+                    chunks = [max(1, size) for size in dndarray.gshape]
+                    chunks[axis] = math.gcd(*counts) or 1
+                    codec_limit_bytes = 2**31 - 1  # PR#1766
+                    while (
+                        reduce(operator.mul, chunks, 1) * dndarray.larray.element_size()
+                        > codec_limit_bytes
+                        and chunks[axis] > 1
+                    ):
+                        chunks[axis] = chunks[axis] // 2 if chunks[axis] % 2 == 0 else 1
+                    zarr_create_kwargs["chunks"] = chunks
 
-                    CODEC_LIMIT_BYTES = 2**31 - 1  # PR#1766
+                zarr.create(**zarr_create_kwargs)
+            except Exception as exc:  # noqa: BLE001
+                error = exc
 
-                    for _ in range(
-                        10
-                    ):  # Use for loop instead of while true for better handling of edge cases
-                        byte_size = reduce(operator.mul, chunks, 1) * dndarray.larray.element_size()
-                        if byte_size > CODEC_LIMIT_BYTES:
-                            if chunks[axis] % 2 == 0:
-                                chunks[axis] /= 2
-                                continue
-                            else:
-                                chunks[axis] = 1
-                                break
-                        else:
-                            break
-                    else:
-                        chunks[axis] = 1
-                        warnings.warn(
-                            "Calculation of chunk size for zarr format unexpectadly defaulted to 1 on the split axis"
-                        )
-
-            dtype = dndarray.dtype.char()
-
-            zarr_create_kwargs = {
-                "store": path,
-                "shape": dndarray.gshape,
-                "dtype": dtype,
-                "overwrite": overwrite,
-                **kwargs,
-            }
-
-            # let zarr choose the chunks itself when none were computed above
-            if chunks is not None:
-                zarr_create_kwargs["chunks"] = chunks.tolist()
-
-            zarr_array = zarr.create(**zarr_create_kwargs)
-
-        # Wait for the file creation to finish
-        dndarray.comm.Barrier()
+        propagate_failure(comm, 1 if error is not None else 0, error)
+        comm.Barrier()
         zarr_array = zarr.open(store=path, mode="r+", **kwargs)
 
-        if dndarray.split is not None:
-            _, _, slices = dndarray.comm.chunk(dndarray.gshape, dndarray.split)
+        if axis is not None and counts[rank]:
+            slices = [slice(None)] * dndarray.ndim
+            slices[axis] = slice(offsets[rank], offsets[rank] + counts[rank])
+            zarr_array[tuple(slices)] = dndarray.larray.cpu().numpy()
+        elif axis is None and rank == 0:
+            zarr_array[:] = dndarray.larray.cpu().numpy()
 
-            zarr_array[slices] = (
-                dndarray.larray.cpu().numpy()  # Numpy array needed as zarr can only understand numpy dtypes and infers it.
-            )
-        else:
-            if dndarray.comm.rank == 0:
-                zarr_array[:] = dndarray.larray.cpu().numpy()
-
-        dndarray.comm.Barrier()
+        comm.Barrier()
 
 
 register_format(

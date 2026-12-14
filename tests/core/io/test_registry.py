@@ -2,8 +2,10 @@
 
 import unittest
 import warnings
+from unittest.mock import patch
 
 import heat as ht
+from heat.core import _config
 from heat.core.io import _registry
 from heat.testing.basic_test import TestCase
 
@@ -38,11 +40,24 @@ class TestRegistry(TestCase):
 
     def test_register_rejects_conflicting_extension(self):
         with self.assertRaises(ValueError):
-            _registry.register_format("conflicting", {".csv"})
+            _registry.register_format("conflicting", {".CSV"})
 
     def test_register_allows_reregistering_same_format(self):
         spec = _registry.register_format("csv", {".csv"}, loader=lambda path: None)
         self.assertEqual(spec.name, "csv")
+
+    def test_supports_rejects_broken_dependency(self):
+        """A dependency with a module spec can still fail at import time."""
+        dependency = "heat_broken_io_dependency"
+        _registry.register_format(
+            "heat_broken", {".HEATBROKEN"}, dependency=dependency, loader=lambda path: None
+        )
+        self.assertEqual(_registry.spec_for_path("data.heatbroken").name, "heat_broken")
+        with patch.object(_config, "is_installed", return_value=True):
+            with patch.object(_config.importlib, "import_module", side_effect=ImportError) as load:
+                self.assertFalse(_registry.supports("heat_broken"))
+                self.assertFalse(_registry.supports("heat_broken"))
+                load.assert_called_once_with(dependency)
 
     def test_supports(self):
         for name in ("csv", "hdf5", "netcdf", "zarr"):

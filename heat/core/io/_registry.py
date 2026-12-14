@@ -12,7 +12,7 @@ from __future__ import annotations
 import dataclasses
 from typing import Callable, Dict, FrozenSet, Iterable, List, NoReturn, Optional
 
-from .._config import OPTIONAL_DEPENDENCIES, is_installed, require_dependency
+from .._config import OPTIONAL_DEPENDENCIES, is_installed, optional_import, require_dependency
 from ..dndarray import DNDarray
 from .utils import extension_of
 
@@ -106,7 +106,7 @@ def register_format(
     >>> ht.load("data.txt", split=0)
     DNDarray([1., 2., 3.], dtype=ht.float64, device=cpu:0, split=0)
     """
-    spec = FormatSpec(name, frozenset(extensions), dependency, loader, saver)
+    spec = FormatSpec(name, frozenset(ext.lower() for ext in extensions), dependency, loader, saver)
     for other in _REGISTRY.values():
         if other.name != name and other.extensions & spec.extensions:
             raise ValueError(
@@ -188,7 +188,9 @@ def supports(name: str) -> bool:
     """
     spec = _REGISTRY.get(name)
     if spec is not None:
-        return spec.loader is not None or spec.saver is not None
+        return (spec.loader is not None or spec.saver is not None) and (
+            spec.dependency is None or optional_import(spec.dependency) is not None
+        )
     if name in OPTIONAL_DEPENDENCIES:
         return is_installed(name)
     raise ValueError(

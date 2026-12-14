@@ -19,7 +19,7 @@ __all__ = ["load_npy_from_path"]
 def load_npy_from_path(
     path: str,
     dtype: Type[datatype] = types.int32,
-    split: int = 0,
+    split: Optional[int] = 0,
     device: Optional[Union[str, Device]] = None,
     comm: Optional[Communication] = None,
 ) -> DNDarray:
@@ -36,8 +36,9 @@ def load_npy_from_path(
         Path to the directory in which the ``.npy`` files are located.
     dtype : datatype, optional
         Data type of the resulting array. Default is ``ht.int32``.
-    split : int, optional
+    split : int or None, optional
         Axis along which the loaded arrays are concatenated and distributed. Default is 0.
+        On a single process, ``None`` flattens the inputs before concatenating.
     device : str or Device, optional
         The device id on which to place the data, defaults to globally set default device.
     comm : Communication, optional

@@ -282,6 +282,7 @@ def save_csv(
     sep: str = ",",
     decimals: int = -1,
     encoding: str = "utf-8",
+    comm: Optional[Communication] = None,
     truncate: bool = True,
 ) -> None:
     """
@@ -306,6 +307,8 @@ def save_csv(
         -1, writes 7 digits for ``float32`` and 15 digits for ``float64``.
     encoding : str, optional
         The encoding used to write the header lines.
+    comm : Communication, optional
+        Retained for compatibility. Writes use the communicator of ``data``.
     truncate : bool, optional
         Whether to truncate an existing file before writing, i.e. fully overwrite it.
         The sane default is True. Setting it to False will not shorten files if
@@ -461,7 +464,7 @@ if _AVAILABLE:
     def load_csv_from_folder(
         path: str,
         dtype: Type[datatype] = types.int32,
-        split: int = 0,
+        split: Optional[int] = 0,
         device: Optional[Union[str, Device]] = None,
         comm: Optional[Communication] = None,
         func: Optional[Callable[[Any], Any]] = None,
@@ -480,8 +483,9 @@ if _AVAILABLE:
             Path to the directory in which the ``.csv`` files are located.
         dtype : datatype, optional
             Data type of the resulting array. Default is ``ht.int32``.
-        split : int, optional
+        split : int or None, optional
             Axis along which the loaded arrays are concatenated and distributed. Default is 0.
+            On a single process, ``None`` flattens the inputs before concatenating.
         device : str or Device, optional
             The device id on which to place the data, defaults to globally set default device.
         comm : Communication, optional

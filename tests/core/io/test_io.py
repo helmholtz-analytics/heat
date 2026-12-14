@@ -128,12 +128,19 @@ class TestIOSurface(TestCase):
         data = ht.arange(8, split=0, dtype=ht.int32)
         data.save_hdf5(path, "data", dtype=ht.float64)
         ht.MPI_WORLD.Barrier()
-        with h5py.File(path, "r") as handle:
-            self.assertEqual(handle["data"].dtype, "float64")
-        ht.MPI_WORLD.Barrier()
+        dtype = error = None
         if ht.MPI_WORLD.rank == 0:
-            os.remove(path)
-        ht.MPI_WORLD.Barrier()
+            try:
+                try:
+                    with h5py.File(path, "r") as handle:
+                        dtype = str(handle["data"].dtype)
+                finally:
+                    os.remove(path)
+            except Exception as exc:
+                error = repr(exc)
+        dtype, error = ht.MPI_WORLD.bcast((dtype, error), root=0)
+        self.assertIsNone(error)
+        self.assertEqual(dtype, "float64")
 
     def test_dndarray_save_methods_cover_every_writable_format(self):
         """Every format with a saver gets a `DNDarray.save_<format>` method."""

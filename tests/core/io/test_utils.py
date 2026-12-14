@@ -117,6 +117,24 @@ class TestIOUtils(TestCase):
         )
         self.assertEqual(called, ["root"] if comm.rank == 0 else [])
 
+    def test_serialized_write_propagates_unpicklable_error(self):
+        """The reporting rank keeps its error and peers receive its diagnostic."""
+        comm = ht.MPI_WORLD
+
+        class LocalError(Exception):
+            pass
+
+        def write():
+            if comm.rank == comm.size - 1:
+                raise LocalError("write failed")
+
+        if comm.rank == comm.size - 1:
+            expected, message = LocalError, "write failed"
+        else:
+            expected, message = RuntimeError, f"rank {comm.size - 1}: LocalError: write failed"
+        with self.assertRaisesRegex(expected, message):
+            utils.serialized_write(comm, True, write, write)
+
     def test_serialized_write_propagates_root_error(self):
         comm = ht.MPI_WORLD
 

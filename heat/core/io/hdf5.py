@@ -20,7 +20,7 @@ from ..dndarray import DNDarray
 from ..stride_tricks import sanitize_axis
 from ..types import datatype
 from ._registry import register_format
-from .utils import sanitize_extension, sanitize_write_mode, serialized_write, size_from_slice
+from .utils import sanitize_write_mode, serialized_write, size_from_slice
 
 __all__ = ["supports_hdf5"]
 
@@ -109,7 +109,7 @@ if _AVAILABLE:
         TypeError
             If any of the input parameters are not of correct type.
         ValueError
-            If ``path`` does not have an HDF5 extension, or a slice has a step other than 1.
+            If a slice has a step other than 1.
 
         See Also
         --------
@@ -197,7 +197,6 @@ if _AVAILABLE:
             raise TypeError(f"split must be None or int, not {type(split)}")
 
         # determine the comm and device the data will be placed on
-        path = sanitize_extension(path, EXTENSIONS, "HDF5")
         device = devices.sanitize_device(device)
         comm = sanitize_comm(comm)
 
@@ -291,7 +290,7 @@ if _AVAILABLE:
         TypeError
             If any of the input parameters are not of correct type.
         ValueError
-            If ``path`` does not have an HDF5 extension, or the access mode is not understood.
+            If the access mode is not understood.
 
         See Also
         --------
@@ -311,7 +310,6 @@ if _AVAILABLE:
         if not isinstance(dataset, str):
             raise TypeError(f"dataset must be str, not {type(path)}")
 
-        path = sanitize_extension(path, EXTENSIONS, "HDF5")
         sanitize_write_mode(mode)
 
         # chunk the data, if no split is set maximize parallel I/O and chunk first axis
@@ -349,7 +347,10 @@ if _AVAILABLE:
                 with h5py.File(path, "r+") as handle:
                     handle[dataset][slices] = data.larray.cpu()
 
-            serialized_write(data.comm, is_split, write_root, write_other)
+            if is_split:
+                serialized_write(data.comm, is_split, write_root, write_other)
+            elif data.comm.rank == 0:
+                write_root()
 
     def load_multiple_hdf5(
         folder: str | Path,

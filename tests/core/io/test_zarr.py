@@ -4,6 +4,7 @@ import os
 import shutil
 import unittest
 from typing import Iterable
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -55,8 +56,11 @@ class TestZarr(TestCase):
                 self.assertTrue(np.array_equal(loaded.numpy(), self.data))
 
     def test_slices_with_default_split(self):
-        loaded = ht.load_zarr(self.path, slices=[slice(2, 9), slice(1, 6)])
-        self.assertTrue(np.array_equal(loaded.numpy(), self.data[2:9, 1:6]))
+        expected = self.data[2:9, 1:6]
+        loaded = ht.load_zarr(self.path, slices=iter((slice(2, 9), slice(1, 6))))
+        self.assertIsNone(loaded.split)
+        self.assertEqual(loaded.lshape, expected.shape)
+        np.testing.assert_array_equal(loaded.numpy(), expected)
 
     def test_wildcard_without_split_is_rejected(self):
         """Concatenating across files needs an axis, so the None default is an error."""
@@ -345,6 +349,25 @@ class TestZarrFormat(IOTestCase):
                         self.assertTrue((dndnumpy == arr).all())
 
                     ht.MPI_WORLD.handle.Barrier()
+
+    def test_save_zarr_unbalanced(self):
+        """Save a sliced array without shifting elements between ranks."""
+        size = ht.MPI_WORLD.size
+        data = ht.arange(4 * size, split=0)[1:]
+        data.save_zarr(self.ZARR_OUT_PATH)
+        loaded = ht.load_zarr(self.ZARR_OUT_PATH, split=0)
+        expected = np.arange(1, 4 * size)
+        _, lshape, _ = ht.MPI_WORLD.chunk(expected.shape, 0)
+        self.assertEqual(loaded.split, 0)
+        self.assertEqual(loaded.lshape, lshape)
+        np.testing.assert_array_equal(loaded.numpy(), expected)
+
+    def test_save_zarr_creation_error(self):
+        """All ranks see a store creation failure before opening the store."""
+        data = ht.arange(8, split=0)
+        with patch("zarr.create", side_effect=OSError("cannot create store")):
+            with self.assertRaisesRegex(OSError, "cannot create store"):
+                data.save_zarr(self.ZARR_OUT_PATH)
 
     def test_load_zarr_arguments(self):
 

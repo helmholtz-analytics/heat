@@ -42,7 +42,7 @@ class TestCSVFolder(IOTestCase):
                 df2 = pd.DataFrame(data2)  # noqa F821
                 nplist.append(df.to_numpy())
                 npdroplist.append(df2.to_numpy())
-                df.to_csv((os.path.join(csv_path, f"csv_test_{i}.csv")), index=False)
+                df.to_csv((os.path.join(csv_path, f"csv_test_{i:06d}.csv")), index=False)
 
             nparray = np.concatenate(nplist)
             npdroparray = np.concatenate(npdroplist)
@@ -66,8 +66,8 @@ class TestCSVFolder(IOTestCase):
         self.assertEqual(load_array_float.dtype, ht.float32)
 
         if ht.MPI_WORLD.rank == 0:
-            self.assertTrue((load_array_npy == nparray).all)
-            self.assertTrue((load_func_array_npy == npdroparray).all)
+            self.assertTrue((load_array_npy == nparray).all())
+            self.assertTrue((load_func_array_npy == npdroparray).all())
 
     def test_load_multiple_csv_exception(self):
 
