@@ -12,7 +12,7 @@ from typing import List, Callable, Union, Optional, Tuple
 from torch._C import Value
 
 from ..communication import MPI
-from .._dtensor_utils import is_dtensor_eligible, try_dtensor_op
+from .._dtensor_utils import try_dtensor_op
 
 from .. import arithmetics
 from .. import complex_math
@@ -597,7 +597,9 @@ def matmul(
         Default is ``False``. If ``True``, if both are not split then ``a`` will be distributed in-place along axis 0.
     allow_dtensor: bool, optional
         Use DTensor for eligible layouts that can multiply local shards without redistributing
-        either operand. Default is ``True``.
+        either operand, when each rank uses a distinct CUDA device and an application-owned
+        PyTorch process group is already initialized and matches the MPI communicator.
+        Default is ``True``.
 
     Notes
     -----
@@ -731,10 +733,10 @@ def matmul(
             or (a.split is None and b.split == batch_dim + 1)
             or (a.split is not None and a.split == b.split and a.split < batch_dim)
         )
-        and is_dtensor_eligible(a, b)
     ):
         expected_split = a.split if a.split is not None else b.split
-        res = try_dtensor_op(torch.matmul, a, b, target_split=expected_split)
+        out_shape = (*batch_shape, a.gshape[-2], b.gshape[-1])
+        res = try_dtensor_op(torch.matmul, a, b, target_split=expected_split, out_shape=out_shape)
         if res is not None:
             return res
 
