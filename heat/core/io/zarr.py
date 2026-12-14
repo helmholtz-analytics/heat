@@ -351,6 +351,9 @@ if _AVAILABLE:
 
         Notes
         -----
+        If a rank fails while writing, all participating ranks raise. The store may be
+        partially written.
+
         Zarr functions by chunking the data, where a chunk is a file inside the store.
         The problem is that only one process writes to it at a time. Therefore when two
         processes try to write to the same chunk one will fail, unless the other finishes before
@@ -434,15 +437,19 @@ if _AVAILABLE:
 
         propagate_failure(comm, 1 if error is not None else 0, error)
         comm.Barrier()
-        zarr_array = zarr.open(store=path, mode="r+", **kwargs)
+        error = None
+        try:
+            zarr_array = zarr.open(store=path, mode="r+", **kwargs)
 
-        if axis is not None and counts[rank]:
-            slices = [slice(None)] * dndarray.ndim
-            slices[axis] = slice(offsets[rank], offsets[rank] + counts[rank])
-            zarr_array[tuple(slices)] = dndarray.larray.cpu().numpy()
-        elif axis is None and rank == 0:
-            zarr_array[:] = dndarray.larray.cpu().numpy()
-
+            if axis is not None and counts[rank]:
+                slices = [slice(None)] * dndarray.ndim
+                slices[axis] = slice(offsets[rank], offsets[rank] + counts[rank])
+                zarr_array[tuple(slices)] = dndarray.larray.cpu().numpy()
+            elif axis is None and rank == 0:
+                zarr_array[:] = dndarray.larray.cpu().numpy()
+        except Exception as exc:  # noqa: BLE001
+            error = exc
+        propagate_failure(comm, rank + 1 if error is not None else 0, error)
         comm.Barrier()
 
 

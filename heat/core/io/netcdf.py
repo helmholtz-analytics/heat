@@ -195,7 +195,8 @@ if _AVAILABLE:
         mode : str, optional
             File access mode, one of ``'w'``, ``'a'``, ``'r+'``.
         dimension_names : list or tuple or str, optional
-            Specifies the netCDF Dimensions used by the variable. Ignored if Variable already exists.
+            Specifies the netCDF dimensions used when creating a variable. If the variable already
+            exists, names are ignored, but a list must still have one entry per data axis.
             Defaults to ``"<variable>_dim_<axis>"`` for every axis.
         is_unlimited : bool, optional
             If True, every dimension created for this variable (i.e. doesn't already exist) is unlimited. Already
@@ -232,6 +233,7 @@ if _AVAILABLE:
             raise TypeError(f"path must be str, not {type(path)}")
         if not isinstance(variable, str):
             raise TypeError(f"variable must be str, not {type(path)}")
+        names_were_list = isinstance(dimension_names, list)
         if dimension_names is None:
             dimension_names = [
                 DIM_TEMPLATE.format(variable, dim) for dim, _ in enumerate(data.shape)
@@ -246,8 +248,22 @@ if _AVAILABLE:
                     type(dimension_names)
                 )
             )
-        if len(dimension_names) != data.ndim:
-            raise ValueError(f"{len(dimension_names)} names given for {len(data.shape)} dimensions")
+
+        def check_dimension_count(names: List[str]) -> None:
+            if len(names) != data.ndim:
+                raise ValueError(f"{len(names)} names given for {data.ndim} dimensions")
+
+        if mode == "w" or names_were_list:
+            check_dimension_count(dimension_names)
+
+        def get_or_create_variable(handle: Any, names: List[str]) -> Any:
+            if variable in handle.variables:
+                return handle.variables[variable]
+            check_dimension_count(names)
+            for name, elements in zip(names, data.shape):
+                if name not in handle.dimensions:
+                    handle.createDimension(name, elements if not is_unlimited else None)
+            return handle.createVariable(variable, data.dtype.char(), names, **kwargs)
 
         # we only support a subset of possible modes
         sanitize_write_mode(mode)
@@ -408,15 +424,7 @@ if _AVAILABLE:
         if netcdf_has_parallel():
             try:
                 with nc.Dataset(path, mode, parallel=True, comm=data.comm.handle) as handle:
-                    if variable in handle.variables:
-                        var = handle.variables[variable]
-                    else:
-                        for name, elements in zip(dimension_names, data.shape):
-                            if name not in handle.dimensions:
-                                handle.createDimension(name, elements if not is_unlimited else None)
-                        var = handle.createVariable(
-                            variable, data.dtype.char(), dimension_names, **kwargs
-                        )
+                    var = get_or_create_variable(handle, dimension_names)
                     merged_slices = __merge_slices(var, file_slices, data)
                     try:
                         var[merged_slices] = (
@@ -438,15 +446,7 @@ if _AVAILABLE:
 
             def write_root() -> None:
                 with nc.Dataset(path, mode) as handle:
-                    if variable in handle.variables:
-                        var = handle.variables[variable]
-                    else:
-                        for name, elements in zip(dimension_names, data.shape):
-                            if name not in handle.dimensions:
-                                handle.createDimension(name, elements if not is_unlimited else None)
-                        var = handle.createVariable(
-                            variable, data.dtype.char(), dimension_names, **kwargs
-                        )
+                    var = get_or_create_variable(handle, dimension_names)
                     var.set_collective(False)  # not possible with non-parallel netcdf
                     if is_split:
                         var[__merge_slices(var, file_slices, data)] = data.larray.cpu()

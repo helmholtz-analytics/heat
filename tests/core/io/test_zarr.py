@@ -4,7 +4,7 @@ import os
 import shutil
 import unittest
 from typing import Iterable
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
@@ -368,6 +368,24 @@ class TestZarrFormat(IOTestCase):
         with patch("zarr.create", side_effect=OSError("cannot create store")):
             with self.assertRaisesRegex(OSError, "cannot create store"):
                 data.save_zarr(self.ZARR_OUT_PATH)
+
+    def test_save_zarr_local_write_errors(self):
+        """All ranks see an open or assignment failure on the last rank."""
+        import zarr
+
+        data = ht.arange(2 * ht.MPI_WORLD.size, split=0)
+        for operation in ("open", "assignment"):
+            with self.subTest(operation=operation):
+                with patch("zarr.open", wraps=zarr.open) as open_store:
+                    if data.comm.rank == data.comm.size - 1:
+                        error = OSError(f"{operation} failed")
+                        if operation == "open":
+                            open_store.side_effect = error
+                        else:
+                            open_store.return_value = MagicMock()
+                            open_store.return_value.__setitem__.side_effect = error
+                    with self.assertRaisesRegex(OSError, f"{operation} failed"):
+                        data.save_zarr(self.ZARR_OUT_PATH, overwrite=True)
 
     def test_load_zarr_arguments(self):
 

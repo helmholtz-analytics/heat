@@ -74,18 +74,24 @@ class TestRegistry(TestCase):
         for name, usable in formats.items():
             self.assertEqual(usable, ht.io.supports(name), name)
 
-    def test_supports_agrees_with_the_deprecated_helpers(self):
+    def test_format_usability_and_dependency_presence(self):
+        """The deprecated helpers detect presence; format queries require an import."""
         pairs = [
-            ("hdf5", ht.io.supports_hdf5),
-            ("netcdf", ht.io.supports_netcdf),
-            ("zarr", ht.io.supports_zarr),
-            ("pandas", ht.io.supports_pandas),
+            ("hdf5", "h5py", ht.io.supports_hdf5),
+            ("netcdf", "netCDF4", ht.io.supports_netcdf),
+            ("zarr", "zarr", ht.io.supports_zarr),
         ]
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
-            for name, deprecated in pairs:
+            for name, dependency, deprecated in pairs:
                 with self.subTest(name=name):
-                    self.assertEqual(ht.io.supports(name), deprecated())
+                    self.assertEqual(deprecated(), _config.is_installed(dependency))
+                    self.assertEqual(
+                        ht.io.supports(name), _config.optional_import(dependency) is not None
+                    )
+                    with patch.object(_registry, "optional_import", return_value=None):
+                        self.assertFalse(ht.io.supports(name))
+            self.assertEqual(ht.io.supports("pandas"), ht.io.supports_pandas())
 
     def test_deprecated_helpers_warn(self):
         for deprecated in (

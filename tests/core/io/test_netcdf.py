@@ -105,6 +105,26 @@ class TestNetCDF(IOTestCase):
                 )
             self.assertTrue((local_data.larray == comparison).all())
 
+    def test_dimension_names_for_existing_and_new_variables(self):
+        """Existing variables ignore string and tuple names; new variables check the count."""
+        path, variable = self.NETCDF_OUT_PATH, self.NETCDF_VARIABLE
+        data = ht.arange(6).reshape((2, 3))
+        ht.save_netcdf(data, path, variable)
+        for names in ("row", ("row",)):
+            ht.save_netcdf(data + 1, path, variable, mode="r+", dimension_names=names)
+            with self.assertRaisesRegex(ValueError, "names given"):
+                ht.save_netcdf(data, path, variable, mode="w", dimension_names=names)
+            with self.assertRaisesRegex(ValueError, "names given"):
+                ht.save_netcdf(data, path, "new", mode="a", dimension_names=names)
+        with self.assertRaisesRegex(ValueError, "names given"):
+            ht.save_netcdf(data, path, variable, mode="r+", dimension_names=["row"])
+
+        loaded = ht.load_netcdf(path, variable)
+        ht.MPI_WORLD.Barrier()
+        self.assertIsNone(loaded.split)
+        self.assertEqual(loaded.lshape, (2, 3))
+        np.testing.assert_array_equal(loaded.numpy(), np.arange(1, 7).reshape((2, 3)))
+
     def test_save_netcdf_exception(self):
         # netcdf support is optional
 

@@ -1283,8 +1283,10 @@ class DNDarray:
         self.__partitions_dict__ = None
 
         # early out for unchanged content
-        if self.comm.size == 1:
+        if self.comm.size == 1 and axis != self.split:
             self.__split = axis
+            self.__lshape_map = None
+            self.__counts_displs = None
         if axis == self.split:
             return self
 

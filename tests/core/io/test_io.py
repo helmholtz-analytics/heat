@@ -6,6 +6,7 @@ import sys
 import unittest
 
 import heat as ht
+from heat.core._config import is_installed
 from heat.testing.basic_test import TestCase
 
 
@@ -88,13 +89,13 @@ class TestIOSurface(TestCase):
             "supports_netcdf",
             "supports_zarr",
         }
-        if ht.io.supports("pandas"):
+        if is_installed("pandas"):
             expected.add("load_csv_from_folder")
-        if ht.io.supports("hdf5"):
+        if is_installed("h5py"):
             expected |= {"load_hdf5", "save_hdf5", "load_multiple_hdf5"}
-        if ht.io.supports("netcdf"):
+        if is_installed("netCDF4"):
             expected |= {"load_netcdf", "save_netcdf"}
-        if ht.io.supports("zarr"):
+        if is_installed("zarr"):
             expected |= {"load_zarr", "save_zarr"}
         return expected
 
