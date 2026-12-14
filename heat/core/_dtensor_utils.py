@@ -176,9 +176,7 @@ def try_dtensor_op(
     if torch_op is torch.matmul and any(a.ndim < 2 for a in args):
         return None
     # A DTensor shard must match Heat's partition before it is marked balanced.
-    if target_split is not None and (
-        out_shape is None or out_shape[target_split] % comm.size != 0
-    ):
+    if target_split is not None and (out_shape is None or out_shape[target_split] % comm.size != 0):
         return None
 
     # All MPI ranks must agree that an application-owned group is usable before
