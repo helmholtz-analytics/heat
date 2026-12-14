@@ -2,7 +2,6 @@
 Internal utilities for bridging Heat DNDarrays and PyTorch DTensor.
 """
 
-import os
 import torch
 import warnings
 from typing import Optional, Sequence, Tuple, Union, Callable
@@ -10,12 +9,11 @@ from typing import Optional, Sequence, Tuple, Union, Callable
 from .communication import MPI, MPI_WORLD
 from .dndarray import DNDarray
 import torch.distributed as dist
-import atexit
 import contextlib
 
 
 try:
-    from torch.distributed.device_mesh import init_device_mesh, DeviceMesh
+    from torch.distributed.device_mesh import DeviceMesh
     from torch.distributed.tensor import DTensor, Shard, Replicate
     from torch.distributed.tensor.placement_types import Placement, Partial
 
@@ -29,37 +27,18 @@ except ImportError:  # pragma: no cover
 _DEVICE_MESHES = {}
 
 
-def _cleanup_dist(dist_module=dist):
-    """
-    Cleans up the PyTorch distributed process group on interpreter exit
-    to avoid NCCL resource leak warnings.
-    """
-    try:
-        if dist_module.is_available() and dist_module.is_initialized():
-            dist_module.destroy_process_group()
-    except Exception:
-        pass
-
-
-# Register the cleanup hook
-atexit.register(_cleanup_dist)
-
-
 def destroy_dtensor_mesh():
     """
-    Destroys the NCCL process group, clears cached device meshes,
-    and returns all reserved GPU memory back to the driver.
+    Clears cached device meshes and releases cached GPU memory.
+
+    The application owns its PyTorch process group and is responsible for destroying it.
     """
     global _DEVICE_MESHES
 
     # 1. Clear cached mesh objects
     _DEVICE_MESHES.clear()
 
-    # 2. Destroy PyTorch distributed process group
-    if dist.is_available() and dist.is_initialized():
-        dist.destroy_process_group()
-
-    # 3. Synchronize and return memory to CUDA driver
+    # Synchronize and return memory to CUDA driver
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
@@ -68,8 +47,7 @@ def destroy_dtensor_mesh():
 @contextlib.contextmanager
 def dtensor_context():
     """
-    Context manager that guarantees all NCCL rings, process groups,
-    and cached memory are destroyed upon exiting the block.
+    Context manager that clears Heat's meshes and cached GPU memory on exit.
     """
     try:
         yield
@@ -79,38 +57,20 @@ def dtensor_context():
 
 def get_or_create_mesh(device, comm) -> Optional["DeviceMesh"]:
     """
-    Retrieves or initializes a 1D DeviceMesh matching the Heat communicator
-    and target compute device (e.g. NCCL for GPUs).
+    Retrieves a 1D DeviceMesh for an existing, application-owned process group.
     """
-    if not DTENSOR_AVAILABLE:
+    if not DTENSOR_AVAILABLE or not dist.is_available() or not dist.is_initialized():
         return None
 
     mesh_type = "cuda" if str(device)[:3] == "gpu" else "cpu"
     comm_id = comm.handle.py2f() if hasattr(comm.handle, "py2f") else id(comm.handle)
-    cache_key = (mesh_type, comm_id)
+    group = dist.group.WORLD
+    cache_key = (mesh_type, comm_id, group)
 
     if cache_key in _DEVICE_MESHES:
         return _DEVICE_MESHES[cache_key]
 
-    if not dist.is_initialized():
-        # Set up torch.distributed env vars from MPI world state
-        os.environ.setdefault("RANK", str(comm.rank))
-        os.environ.setdefault("WORLD_SIZE", str(comm.size))
-        os.environ.setdefault("MASTER_ADDR", os.environ.get("MASTER_ADDR", "127.0.0.1"))
-        os.environ.setdefault("MASTER_PORT", os.environ.get("MASTER_PORT", "29500"))
-
-        if mesh_type == "cuda" and torch.cuda.is_available():
-            local_rank = int(
-                os.environ.get("OMPI_COMM_WORLD_LOCAL_RANK", comm.rank % torch.cuda.device_count())
-            )
-            torch.cuda.set_device(local_rank)
-            backend = "nccl"
-        else:
-            backend = "mpi" if dist.is_mpi_available() else "gloo"
-
-        dist.init_process_group(backend=backend)
-
-    mesh = init_device_mesh(mesh_type, (comm.size,))
+    mesh = DeviceMesh.from_group(group, mesh_type)
     _DEVICE_MESHES[cache_key] = mesh
     return mesh
 
@@ -118,32 +78,47 @@ def get_or_create_mesh(device, comm) -> Optional["DeviceMesh"]:
 def is_dtensor_eligible(*arrays) -> bool:
     """
     Checks if all input arrays can be safely represented as DTensors.
-    Requires GPU execution, global MPI_WORLD communicator, balanced chunks,
-    and evenly split dimensions.
+    Requires a distinct CUDA device per rank, the global MPI_WORLD
+    communicator, and evenly split dimensions.
     """
-    if not DTENSOR_AVAILABLE or not arrays:
+    if not DTENSOR_AVAILABLE or not arrays or all(a.split is None for a in arrays):
         return False
 
     first_comm = arrays[0].comm
-    for a in arrays:
-        # DTensor execution is beneficial for GPU/CUDA backends
-        if str(a.device)[:3] != "gpu":
-            return False
+    # Subcommunicators must use native MPI, without a collective on MPI_WORLD.
+    if (
+        first_comm != MPI_WORLD
+        or not first_comm.is_distributed()
+        or str(arrays[0].device)[:3] != "gpu"
+    ):
+        return False
 
-        # Guard: Only allow the global world communicator.
-        # Sub-communicators created by algorithms (e.g. HSVD, TS-QR) must use native MPI.
-        if a.comm != MPI_WORLD or a.comm != first_comm or not a.comm.is_distributed():
-            return False
+    # Collect one small identifier per rank, never the distributed operands.
+    # Checking local shard shapes avoids a conditional collective in is_balanced().
+    device_uuid = None
+    try:
+        device = arrays[0].larray.device
+        if device.type == "cuda" and all(
+            str(a.device)[:3] == "gpu"
+            and a.comm == first_comm
+            and a.larray.device == device
+            and (
+                a.split is None
+                or (
+                    a.gshape[a.split] % first_comm.size == 0
+                    and a.lshape == first_comm.chunk(a.gshape, a.split)[1]
+                )
+            )
+            for a in arrays
+        ):
+            device_uuid = torch.cuda.get_device_properties(device).uuid
+            if device_uuid:
+                device_uuid = str(device_uuid)
+    except Exception:
+        device_uuid = None
 
-        # Guard: DTensor 1D Shard requires balanced allocations across all ranks
-        if not a.is_balanced():
-            return False
-
-        # DTensor 1D Shard requires clean divisibility (no remainder chunks)
-        if a.split is not None and (a.gshape[a.split] % a.comm.size != 0):
-            return False
-
-    return True
+    device_uuids = first_comm.handle.allgather(device_uuid)
+    return all(device_uuids) and len(set(device_uuids)) == first_comm.size
 
 
 def dndarray_to_dtensor(dndarray: "DNDarray", mesh: "DeviceMesh") -> "DTensor":
@@ -198,13 +173,40 @@ def try_dtensor_op(
         return None
 
     comm = args[0].comm
+    if torch_op is torch.matmul and any(a.ndim < 2 for a in args):
+        return None
+    # A DTensor shard must match Heat's partition before it is marked balanced.
+    if target_split is not None and (out_shape is None or out_shape[target_split] % comm.size != 0):
+        return None
+
+    # All MPI ranks must agree that an application-owned group is usable before
+    # any rank enters DTensor. Never initialize or change the application's group.
+    comm_handle = comm.handle if hasattr(comm, "handle") else comm
+    try:
+        ready = (
+            dist.is_available()
+            and dist.is_initialized()
+            and dist.get_world_size() == comm.size
+            and dist.get_rank() == comm.rank
+            and torch.cuda.is_available()
+            and all(a.larray.device.type == "cuda" for a in args)
+            and all(a.larray.device.index == torch.cuda.current_device() for a in args)
+        )
+    except Exception:
+        ready = False
+    if not comm_handle.allreduce(int(ready), op=MPI.MIN):
+        return None
 
     # Collective memory check
     if str(args[0].device)[:3] == "gpu" and torch.cuda.is_available():
         device_idx = args[0].larray.device
-        local_free_mem, _ = torch.cuda.mem_get_info(device_idx)
-        comm_handle = comm.handle if hasattr(comm, "handle") else comm
+        try:
+            local_free_mem, _ = torch.cuda.mem_get_info(device_idx)
+        except Exception:
+            local_free_mem = 0
         min_free_mem = comm_handle.allreduce(local_free_mem, op=MPI.MIN)
+        if min_free_mem <= 0:
+            return None
 
         if torch_op is torch.matmul and len(args) == 2:
             m = args[0].gshape[-2]
@@ -217,11 +219,15 @@ def try_dtensor_op(
             if needed_bytes > 0.8 * min_free_mem:
                 return None
 
+    # Mesh creation is local; agree on its success before entering DTensor.
     try:
         mesh = get_or_create_mesh(args[0].device, comm)
-        if mesh is None:
-            return None
+    except Exception:
+        mesh = None
+    if not comm_handle.allreduce(int(mesh is not None), op=MPI.MIN):
+        return None
 
+    try:
         dt_args = [dndarray_to_dtensor(a, mesh) for a in args]
         dt_res = torch_op(*dt_args, **kwargs)
 
