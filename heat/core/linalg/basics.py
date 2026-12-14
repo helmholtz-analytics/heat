@@ -596,7 +596,8 @@ def matmul(
         Whether to distribute ``a`` in the case that both ``a.split is None`` and ``b.split is None``.
         Default is ``False``. If ``True``, if both are not split then ``a`` will be distributed in-place along axis 0.
     allow_dtensor: bool, optional
-        Test
+        Use DTensor for eligible layouts that can multiply local shards without redistributing
+        either operand. Default is ``True``.
 
     Notes
     -----
@@ -649,13 +650,6 @@ def matmul(
     """
     sanitation.sanitize_in(a)
     sanitation.sanitize_in(b)
-
-    if allow_dtensor:
-        if is_dtensor_eligible(a, b):
-            expected_split = a.split if a.split is not None else b.split
-            res = try_dtensor_op(torch.matmul, a, b, target_split=expected_split)
-            if res is not None:
-                return res
 
     # if a.is_distributed() or b.is_distributed():
     #     # route through DTensor if it makes sense
@@ -726,6 +720,23 @@ def matmul(
             raise NotImplementedError(
                 "Batched matrix-vector multiplication is not supported, try using expand_dims to make it a batched matrix-matrix multiplication."
             )
+
+    # Only use DTensor when the output shard can be computed from local operands.
+    if (
+        allow_dtensor
+        and not vector_flag
+        and batch_dim >= 0
+        and (
+            (a.split == batch_dim and b.split is None)
+            or (a.split is None and b.split == batch_dim + 1)
+            or (a.split is not None and a.split == b.split and a.split < batch_dim)
+        )
+        and is_dtensor_eligible(a, b)
+    ):
+        expected_split = a.split if a.split is not None else b.split
+        res = try_dtensor_op(torch.matmul, a, b, target_split=expected_split)
+        if res is not None:
+            return res
 
     comm = a.comm
     ndim = max(a.ndim, b.ndim)
