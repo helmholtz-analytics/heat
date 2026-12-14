@@ -1623,13 +1623,15 @@ class TestStatistics(TestCase):
             self.assertEqual(ht.var(ht.array([0.0], split=None), axis=0, ddof=0), 0)
 
     def test_moments_axis_forms(self):
+        dtype = ht.float32 if self.is_mps else ht.float64
+        np_dtype = np.float32 if self.is_mps else np.float64
         # a tuple, a list, a torch.Tensor and negative entries all describe the same axes and
         # must give the same moments, also when the split axis is among them
-        np_data = np.arange(2 * 3 * 4, dtype=np.float64).reshape(2, 3, 4)
+        np_data = np.arange(2 * 3 * 4, dtype=np_dtype).reshape(2, 3, 4)
         multi_axes = [(0, 2), [0, 2], [0, -1], (-3, 2), torch.tensor([0, 2])]
         single_axes = [1, -2, torch.tensor(1)]
         for split in [None, 0, 1, 2]:
-            x = ht.array(np_data, dtype=ht.float64, split=split)
+            x = ht.array(np_data, dtype=dtype, split=split)
             for axes, reduced in [(multi_axes, (0, 2)), (single_axes, 1)]:
                 for axis in axes:
                     with self.subTest(f"{split=} {axis=}"):
@@ -1657,9 +1659,9 @@ class TestStatistics(TestCase):
         # mean and var used to return NaN if the leading process chunks were empty, see #2495
         comm = self.comm
         if comm.rank < 2:
-            local_data = torch.tensor([], dtype=torch.float32)
+            local_data = torch.tensor([], dtype=torch.float32, device=self.device.torch_device)
         else:
-            local_data = torch.tensor([comm.rank], dtype=torch.float32)
+            local_data = torch.tensor([comm.rank], dtype=torch.float32, device=self.device.torch_device)
         data = ht.DNDarray(
             local_data,
             gshape=(comm.size - 2,),
@@ -1678,8 +1680,8 @@ class TestStatistics(TestCase):
         # the unbiased variance of a single element is undefined, no matter which process
         # holds it; it must be NaN and must not depend on the distribution
         comm = self.comm
-        empty = torch.tensor([], dtype=torch.float32)
-        single = torch.tensor([0.0], dtype=torch.float32)
+        empty = torch.tensor([], dtype=torch.float32, device=self.device.torch_device)
+        single = torch.tensor([0.0], dtype=torch.float32, device=self.device.torch_device)
 
         for owner in [0, comm.size - 1]:
             local_data = single if comm.rank == owner else empty
@@ -1703,9 +1705,9 @@ class TestStatistics(TestCase):
 
         local_data = torch.tensor([], dtype=torch.float32)
         if comm.size == 1:
-            local_data = torch.tensor([0.0, 1.0], dtype=torch.float32)
+            local_data = torch.tensor([0.0, 1.0], dtype=torch.float32, device=self.device.torch_device)
         elif comm.rank <= 1:
-            local_data = torch.tensor([comm.rank], dtype=torch.float32)
+            local_data = torch.tensor([comm.rank], dtype=torch.float32, device=self.device.torch_device)
 
         data = ht.DNDarray(
             local_data,
