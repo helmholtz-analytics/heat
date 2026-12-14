@@ -420,6 +420,38 @@ class TestFactories(TestCase):
                 dim = self.get_rank() + 1
                 ht.array([[0] * dim] * dim, is_split=0)
 
+    def test_array_is_split_mixed_dtypes(self):
+        """Local slices with different dtypes must result in the same, promoted dtype on all ranks."""
+        rank, size = self.get_rank(), self.get_size()
+        type_pairs = [(torch.int32, torch.float32), (torch.int64, torch.int16)]
+        if not self.is_mps:
+            type_pairs.append((torch.float32, torch.float64))
+        for first, other in type_pairs:
+            expected_dtype = ht.types.canonical_heat_type(first)
+            if size > 1:
+                expected_dtype = ht.promote_types(first, other)
+            # uneven local shapes, rank 0 has one row more
+            local_rows = 3 if rank == 0 else 2
+            offset = 0 if rank == 0 else 3 + 2 * (rank - 1)
+            local = torch.arange(
+                offset * 4, (offset + local_rows) * 4, device=self.device.torch_device
+            ).reshape(local_rows, 4)
+            local = local.to(first if rank == 0 else other)
+            for is_split, data in ((0, local), (1, local.T)):
+                x = ht.array(data, is_split=is_split)
+                # all ranks report the same dtype (checked collectively first, so that a
+                # mismatch fails on every rank instead of hanging the other ranks)
+                dtypes = x.comm.allgather(x.dtype)
+                self.assertEqual(dtypes, [expected_dtype] * size)
+                self.assertEqual(x.larray.dtype, expected_dtype.torch_type())
+                self.assertEqual(x.split, is_split)
+                self.assertEqual(x.lshape, tuple(data.shape))
+                n_rows = 3 + 2 * (size - 1)
+                expected = np.arange(n_rows * 4).reshape(n_rows, 4)
+                if is_split == 1:
+                    expected = expected.T
+                np.testing.assert_array_equal(x.numpy(), expected)
+
     def test_array_implicit_device_selection(self):
         # test implicit device selection
         for device in ['cpu', 'cuda', 'mps']:

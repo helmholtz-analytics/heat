@@ -478,6 +478,16 @@ def array(
                 "Unable to construct DNDarray. Local data slices have inconsistent shapes or dimensions."
             )
 
+        # the local slices may have different dtypes (e.g. float32 on one rank, float64 on
+        # another); promote them to a common dtype, as for concatenation, so that the global
+        # array has the same dtype on every rank
+        common_dtype = dtype
+        for local_dtype in comm.allgather(dtype.torch_type()):
+            common_dtype = types.promote_types(common_dtype, local_dtype)
+        if common_dtype != dtype:
+            dtype = common_dtype
+            obj = obj.type(dtype.torch_type())
+
         total_split_shape = np.array(lshape[is_split])
         comm.Allreduce(MPI.IN_PLACE, total_split_shape, MPI.SUM)
         gshape[is_split] = total_split_shape.item()
