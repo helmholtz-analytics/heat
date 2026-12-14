@@ -423,13 +423,21 @@ class TestFactories(TestCase):
     def test_array_is_split_mixed_dtypes(self):
         """Local slices with different dtypes must result in the same, promoted dtype on all ranks."""
         rank, size = self.get_rank(), self.get_size()
-        type_pairs = [(torch.int32, torch.float32), (torch.int64, torch.int16)]
+        type_pairs = [
+            (torch.int32, torch.float32),
+            (torch.int64, torch.int16),
+            (torch.int64, torch.float32),
+        ]
         if not self.is_mps:
             type_pairs.append((torch.float32, torch.float64))
         for first, other in type_pairs:
             expected_dtype = ht.types.canonical_heat_type(first)
+            mps_fallback = False
             if size > 1:
                 expected_dtype = ht.promote_types(first, other)
+                # MPS has no float64: fall back to float32 with a warning, as in concatenate
+                if self.is_mps and expected_dtype == ht.float64:
+                    expected_dtype, mps_fallback = ht.float32, True
             # uneven local shapes, rank 0 has one row more
             local_rows = 3 if rank == 0 else 2
             offset = 0 if rank == 0 else 3 + 2 * (rank - 1)
@@ -438,7 +446,11 @@ class TestFactories(TestCase):
             ).reshape(local_rows, 4)
             local = local.to(first if rank == 0 else other)
             for is_split, data in ((0, local), (1, local.T)):
-                x = ht.array(data, is_split=is_split)
+                if mps_fallback:
+                    with self.assertWarns(UserWarning):
+                        x = ht.array(data, is_split=is_split)
+                else:
+                    x = ht.array(data, is_split=is_split)
                 # all ranks report the same dtype (checked collectively first, so that a
                 # mismatch fails on every rank instead of hanging the other ranks)
                 dtypes = x.comm.allgather(x.dtype)
@@ -448,9 +460,26 @@ class TestFactories(TestCase):
                 self.assertEqual(x.lshape, tuple(data.shape))
                 n_rows = 3 + 2 * (size - 1)
                 expected = np.arange(n_rows * 4).reshape(n_rows, 4)
+                local_expected = expected[offset : offset + local_rows]
                 if is_split == 1:
-                    expected = expected.T
-                np.testing.assert_array_equal(x.numpy(), expected)
+                    expected, local_expected = expected.T, local_expected.T
+                self.assertEqual(x.gshape, expected.shape)
+                # compare the local slice, then the global array (skipped on MPS, where
+                # numpy() of a distributed array returns zeros with a non-MPS-aware MPI)
+                np.testing.assert_array_equal(x.larray.cpu().numpy(), local_expected)
+                if not self.is_mps:
+                    np.testing.assert_array_equal(x.numpy(), expected)
+
+                # copy=False: promoting mixed local dtypes needs a copy, so every rank raises
+                if size > 1:
+                    with self.assertRaises(ValueError):
+                        ht.array(data, is_split=is_split, copy=False)
+
+        # copy=False with matching local dtypes still reuses the local buffer
+        local = torch.arange(3 * rank, 3 * rank + 3, device=self.device.torch_device)
+        x = ht.array(local, is_split=0, copy=False)
+        self.assertEqual(x.larray.data_ptr(), local.data_ptr())
+        self.assertEqual(x.dtype, ht.int64)
 
     def test_array_implicit_device_selection(self):
         # test implicit device selection

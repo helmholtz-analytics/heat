@@ -481,9 +481,21 @@ def array(
         # the local slices may have different dtypes (e.g. float32 on one rank, float64 on
         # another); promote them to a common dtype, as for concatenation, so that the global
         # array has the same dtype on every rank
+        # (every rank gathers the same list, so all ranks take the same decisions below)
+        local_types = comm.allgather((dtype.torch_type(), obj.is_mps))
         common_dtype = dtype
-        for local_dtype in comm.allgather(dtype.torch_type()):
+        for local_dtype, _ in local_types:
             common_dtype = types.promote_types(common_dtype, local_dtype)
+        if common_dtype == types.float64 and any(local_is_mps for _, local_is_mps in local_types):
+            warnings.warn("MPS does not support float64, using float32 instead")
+            common_dtype = types.float32
+        if copy is False and any(
+            local_dtype != common_dtype.torch_type() for local_dtype, _ in local_types
+        ):
+            raise ValueError(
+                "argument `copy` is set to False, but a copy is necessary to promote the local "
+                "slices to a common dtype. Set copy=None to allow copies."
+            )
         if common_dtype != dtype:
             dtype = common_dtype
             obj = obj.type(dtype.torch_type())
