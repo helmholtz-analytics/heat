@@ -4,7 +4,9 @@ on:
   pull_request_target:
     types: [opened, reopened, synchronize]
     paths:
-      - '.github/**'
+      - '.github/actions/trigger_codebase_benchmarks/**'
+      - '.github/actions/trigger_codebase_tests/**'
+      - '.github/workflows/**'
       - 'heat/**'
       - 'tests/**'
       - 'codecov.yml'
