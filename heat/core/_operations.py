@@ -522,16 +522,22 @@ def __reduce_op(
             split = None
             balanced = True
             if x.comm.is_distributed():
-                # MPI.MAX/MPI.MIN compare with `<`/`>` and therefore silently drop NaNs (the
-                # outcome depends on the order in which the partial results are combined).
-                # Propagate NaNs explicitly, like torch.max/torch.min and numpy.max/numpy.min.
-                nan_mask = None
+                # MPI.MAX/MPI.MIN compare with `<`/`>` and therefore silently drop NaNs. Reduce
+                # an order-preserving integer view instead (negative floats: flip all bits but
+                # the sign), with NaN mapped to the integer max/min so that it always wins.
+                # See https://en.wikipedia.org/wiki/IEEE_754#Design_rationale
                 if reduction_op in (MPI.MAX, MPI.MIN) and partial.is_floating_point():
-                    nan_mask = torch.isnan(partial)
-                    x.comm.Allreduce(MPI.IN_PLACE, nan_mask, MPI.LOR)
-                x.comm.Allreduce(MPI.IN_PLACE, partial, reduction_op)
-                if nan_mask is not None:
-                    partial.masked_fill_(nan_mask, float("nan"))
+                    itype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[partial.element_size()]
+                    info = torch.iinfo(itype)
+                    key = partial.contiguous().view(itype)
+                    key = key ^ ((key >> (info.bits - 1)) & info.max)
+                    key.masked_fill_(
+                        torch.isnan(partial), info.max if reduction_op == MPI.MAX else info.min
+                    )
+                    x.comm.Allreduce(MPI.IN_PLACE, key, reduction_op)
+                    partial = (key ^ ((key >> (info.bits - 1)) & info.max)).view(partial.dtype)
+                else:
+                    x.comm.Allreduce(MPI.IN_PLACE, partial, reduction_op)
         elif axis is not None and not keepdims:
             down_dims = len(tuple(dim for dim in axis if dim < x.split))
             split -= down_dims
