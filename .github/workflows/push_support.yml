@@ -9,7 +9,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(vars.MATRIX_MAX_PARALLEL) || '1' }}
+      max-parallel: ${{ fromJSON(vars.MATRIX_MAX_PARALLEL || '1') }}
       matrix:
         py-version:
           - '3.12' # Oldest supported
