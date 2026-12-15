@@ -16,7 +16,6 @@ jobs:
       (startsWith(github.event.comment.body, '/run-tests') || startsWith(github.event.comment.body, '/run-benchmarks'))
     permissions:
       contents: read
-      issues: read
       pull-requests: write # needed for gh pr view metadata and 👀 acknowledgment reaction
     steps:
       - name: Harden the runner
