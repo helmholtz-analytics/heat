@@ -1515,7 +1515,11 @@ class TestStatistics(TestCase):
         # produce NaN
         def value(res):
             # non-distributed ht.std returns a Python scalar
-            return res.item() if isinstance(res, ht.DNDarray) else res
+            if isinstance(res, ht.DNDarray):
+                self.assertIsNone(res.split)
+                self.assertEqual(res.lshape, ())
+                return res.item()
+            return res
 
         size = ht.MPI_WORLD.size
         dtypes = (np.float32,) if self.is_mps else (np.float32, np.float64)
