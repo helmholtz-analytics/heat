@@ -210,8 +210,16 @@ def where(
         # Each branch is converted inside its own selection, so that a converted copy is
         # freed before the next one is made, and the mask is freed before the addition:
         # this keeps the peak memory below that of the former expression.
-        x_part = _operations.__binary_op(_select_where_true, mask, _as_dtype(x, dtype, cond))
-        y_part = _operations.__binary_op(_select_where_false, mask, _as_dtype(y, dtype, cond))
+        x_part = _operations.__binary_op(
+            lambda m, v: torch.where(m != 0, v, _fill_value(v.dtype, v.device)),
+            mask,
+            _as_dtype(x, dtype, cond),
+        )
+        y_part = _operations.__binary_op(
+            lambda m, v: torch.where(m == 0, v, _fill_value(v.dtype, v.device)),
+            mask,
+            _as_dtype(y, dtype, cond),
+        )
         del mask
         # y term first, as in the former (cond == 0) * y + cond * x: the first operand takes
         # precedence for the distribution of the result
@@ -267,13 +275,3 @@ def _fill_value(dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     """Return -0 for floating point and complex dtypes, 0 otherwise, as a 0-d tensor."""
     zero = torch.zeros((), dtype=dtype, device=device)
     return -zero if (dtype.is_floating_point or dtype.is_complex) else zero
-
-
-def _select_where_true(cond: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-    """Return ``values`` where ``cond`` is non-zero and -0 elsewhere, without arithmetic on ``values``."""
-    return torch.where(cond != 0, values, _fill_value(values.dtype, values.device))
-
-
-def _select_where_false(cond: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-    """Return ``values`` where ``cond`` is zero and -0 elsewhere, without arithmetic on ``values``."""
-    return torch.where(cond == 0, values, _fill_value(values.dtype, values.device))
