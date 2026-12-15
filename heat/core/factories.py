@@ -481,16 +481,17 @@ def array(
         # the local slices may have different dtypes (e.g. float32 on one rank, float64 on
         # another); promote them to a common dtype, as for concatenation, so that the global
         # array has the same dtype on every rank
-        # (every rank gathers the same list, so all ranks take the same decisions below)
-        local_types = comm.allgather((dtype.torch_type(), obj.is_mps))
+        # (every rank gathers the same list, so all ranks take the same decisions below);
+        # the local extents along the split axis are gathered in the same call for gshape
+        local_info = comm.allgather((dtype.torch_type(), obj.is_mps, int(lshape[is_split])))
         common_dtype = dtype
-        for local_dtype, _ in local_types:
+        for local_dtype, _, _ in local_info:
             common_dtype = types.promote_types(common_dtype, local_dtype)
-        if common_dtype == types.float64 and any(local_is_mps for _, local_is_mps in local_types):
+        if common_dtype == types.float64 and any(local_is_mps for _, local_is_mps, _ in local_info):
             warnings.warn("MPS does not support float64, using float32 instead")
             common_dtype = types.float32
         if copy is False and any(
-            local_dtype != common_dtype.torch_type() for local_dtype, _ in local_types
+            local_dtype != common_dtype.torch_type() for local_dtype, _, _ in local_info
         ):
             raise ValueError(
                 "argument `copy` is set to False, but a copy is necessary to promote the local "
@@ -500,9 +501,7 @@ def array(
             dtype = common_dtype
             obj = obj.type(dtype.torch_type())
 
-        total_split_shape = np.array(lshape[is_split])
-        comm.Allreduce(MPI.IN_PLACE, total_split_shape, MPI.SUM)
-        gshape[is_split] = total_split_shape.item()
+        gshape[is_split] = sum(local_split for _, _, local_split in local_info)
         split = is_split
         # compare to calculated balanced lshape (cf. dndarray.is_balanced())
         _, test_lshape, _ = comm.chunk(gshape, split)
