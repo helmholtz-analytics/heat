@@ -16,8 +16,7 @@ jobs:
       (startsWith(github.event.comment.body, '/run-tests') || startsWith(github.event.comment.body, '/run-benchmarks'))
     permissions:
       contents: read
-      issues: write        # needed to add the 👀 acknowledgment reaction
-      pull-requests: read  # needed for gh pr view metadata
+      pull-requests: write # needed for gh pr view metadata and 👀 acknowledgment reaction
     steps:
       - name: Harden the runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -25,6 +24,7 @@ jobs:
           egress-policy: audit
 
       - name: Acknowledge command
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
