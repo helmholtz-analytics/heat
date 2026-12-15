@@ -1032,8 +1032,12 @@ class TestStatistics(TestCase):
             edge[-1, 3] = -np.inf
             edge[::2, 4] = -0.0
             edge[:, 5] = -0.0
-            # fewer rows than processes: empty shards along split=0
-            short = np.array([[np.nan, -1.0, -0.0], [2.0, -np.inf, 0.0]], dtype=dtype)
+            # fewer rows than processes: empty shards along split=0; the all--inf and all-+inf
+            # columns check that the empty shards contribute -inf/+inf, not -finfo.max/finfo.max
+            short = np.array(
+                [[np.nan, -1.0, -0.0, -np.inf, np.inf], [2.0, -np.inf, 0.0, -np.inf, np.inf]],
+                dtype=dtype,
+            )
             for arr in (data, edge, short):
                 for split in (None, 0, 1):
                     x = ht.array(arr, split=split)
