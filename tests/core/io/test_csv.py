@@ -230,15 +230,10 @@ class TestCSV(IOTestCase):
         cases = {
             "negative": rng.uniform(-5, 5, (7 * comm.size + 3, 3)).astype(np.float32),
             "integer": rng.integers(-1000, 1000, (5 * comm.size + 1, 4)),
-            # values below 0.1 print wider than the computed row width, so that rows overlap
             "narrow": rng.uniform(-0.05, 0.05, (6 * comm.size + 1, 2)),
         }
         for name, values in cases.items():
             for split in (None, 0, 1):
-                if name == "narrow" and split is not None:
-                    # which of two overlapping rows of different processes wins depends on
-                    # the order of their writes
-                    continue
                 with self.subTest(case=name, split=split):
                     data = ht.array(values, split=split)
                     whole = os.path.join(folder, f"{name}_{split}_whole.csv")
@@ -248,6 +243,45 @@ class TestCSV(IOTestCase):
                         ht.save_csv(data, batched, header_lines=["# header"])
                     with open(whole, "rb") as one, open(batched, "rb") as other:
                         self.assertEqual(one.read(), other.read())
+        comm.Barrier()
+
+    def test_save_csv_rows_have_a_fixed_width(self):
+        """Values below 0.1, all zeros or no decimals still give rows of one width.
+
+        Values below 0.1 used to be counted without their leading 0, so that rows overlapped.
+        """
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        rng = np.random.default_rng(4)
+        shape = (5 * comm.size + 2, 3)
+        cases = [
+            (name, dtype, values, decimals)
+            for dtype in (np.float32, np.float64)
+            for name, values, decimals in (
+                ("positive", rng.uniform(0, 0.1, shape), -1),
+                ("negative", rng.uniform(-0.1, 0, shape), -1),
+                ("mixed", rng.uniform(-0.1, 0.1, shape), -1),
+                ("no_decimals", rng.uniform(-50, 50, shape), 0),
+            )
+        ] + [("zeros", np.int64, np.zeros(shape), -1)]
+        for name, dtype, values, decimals in cases:
+            values = values.astype(dtype)
+            places = {np.float32: 7, np.float64: 15, np.int64: 0}[dtype] if decimals < 0 else 0
+            for split in (None, 0, 1):
+                with self.subTest(case=name, dtype=dtype.__name__, split=split):
+                    path = os.path.join(folder, f"{name}_{dtype.__name__}_{split}.csv")
+                    ht.save_csv(ht.array(values, split=split), path, decimals=decimals)
+                    with open(path) as handle:
+                        widths = {len(line) for line in handle}
+                    self.assertEqual(len(widths), 1, widths)
+                    np.testing.assert_allclose(
+                        np.loadtxt(path, delimiter=",", ndmin=2), values, rtol=0, atol=10**-places
+                    )
+                    loaded = ht.load_csv(path, split=split, dtype=ht.float64)
+                    _, lshape, _ = comm.chunk(shape, split)
+                    self.assertEqual(loaded.split, split)
+                    self.assertEqual(loaded.lshape, lshape)
+                    np.testing.assert_allclose(loaded.numpy(), values, rtol=0, atol=10**-places)
         comm.Barrier()
 
     def test_load_csv_parse_error_raises_on_every_rank(self):

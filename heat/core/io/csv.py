@@ -12,7 +12,6 @@ import itertools
 import warnings
 
 import os
-from math import log10
 from typing import Any, Callable, Iterable, List, Optional, Type, Union
 
 import numpy as np
@@ -390,34 +389,24 @@ def save_csv(
     data_min = smin(data).item()  # at least min is used twice, so cache it here
     data_max = smax(data).item()
     sign = 1 if data_min < 0 else 0
-    if abs(data_max) > 0 or abs(data_min) > 0:
-        pre_point_digits = int(log10(max(abs(data_max), abs(data_min)))) + 1
-    else:
-        pre_point_digits = 1
-
-    dec_sep = 1
-    fmt = ""
-    if types.issubdtype(data.dtype, types.integer):
+    integer = types.issubdtype(data.dtype, types.integer)
+    if integer:
         decimals = 0
-        dec_sep = 0
-        if sign == 1:
-            fmt = "%%%-dd" % (pre_point_digits + 1)
-        else:
-            fmt = "%%%dd" % (pre_point_digits)
-    elif types.issubdtype(data.dtype, types.floating):
-        if decimals == -1:
-            decimals = 7 if data.dtype is types.float32 else 15
-        if sign == 1:
-            fmt = "%%%-d.%df" % (pre_point_digits + decimals + 2, decimals)
-        else:
-            fmt = "%%%d.%df" % (pre_point_digits + decimals + 1, decimals)
-
-    # sign + decimal separator + pre separator digits + decimals (post separator)
-    item_size = decimals + dec_sep + sign + pre_point_digits
-    # each item is one position larger than its representation, either b/c of separator or line break
+    elif decimals == -1:
+        decimals = 7 if data.dtype is types.float32 else 15
+    # "%.0f" prints no decimal separator
+    dec_sep = 1 if decimals else 0
+    # digits in front of the decimal point of the widest value as printed: at least the 0 of
+    # a value below 1, and one more if rounding to `decimals` carries into a new digit
+    pre_point_digits = len(str(int(round(max(abs(data_max), abs(data_min)), decimals))))
+    # sign + pre separator digits + decimal separator + decimals (post separator)
+    item_size = sign + pre_point_digits + dec_sep + decimals
+    fmt = f"%{item_size}" + ("d" if integer else f".{decimals}f")
+    # every item is followed by the separator, the last one of a row by a line break instead
+    sep_width = len(sep.encode("utf-8"))
     row_width = item_size + 1
     if len(data.shape) > 1:
-        row_width = data.shape[1] * (item_size + 1)
+        row_width = data.shape[1] * (item_size + sep_width) - sep_width + 1
 
     offset = len(header)  # all splits
     if data.split == 0:
@@ -425,7 +414,7 @@ def save_csv(
         offset = offset + displs[data.comm.rank] * row_width
     elif data.split == 1:
         _, displs = data.counts_displs()
-        offset = offset + displs[data.comm.rank] * (item_size + 1)
+        offset = offset + displs[data.comm.rank] * (item_size + sep_width)
 
     # MPI.File.Open and Close are collective: a formatting or write error is caught by
     # collective_errors, so every process still reaches Close
@@ -451,11 +440,8 @@ def save_csv(
                         for i, row_bytes in enumerate(rows):
                             csv_out.Write_at(position + i * row_width, row_bytes)
                     else:
-                        # adjacent rows: a row longer than row_width is overwritten by the next,
-                        # as with one write per row
-                        csv_out.Write_at(
-                            position, b"".join(row[:row_width] for row in rows[:-1]) + rows[-1]
-                        )
+                        # adjacent rows, each exactly row_width bytes long
+                        csv_out.Write_at(position, b"".join(rows))
     finally:
         csv_out.Close()
     data.comm.Barrier()
