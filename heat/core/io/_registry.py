@@ -77,7 +77,8 @@ def register_format(
     name : str
         Short name of the format, e.g. ``"hdf5"``.
     extensions : Iterable[str]
-        File extensions claimed by this format, including the leading dot.
+        File extensions claimed by this format, including the leading dot. Matched
+        case-insensitively.
     dependency : str, optional
         Import name of the third-party package the format needs, if any.
     loader : Callable[..., DNDarray], optional
@@ -173,8 +174,8 @@ def supports(name: str) -> bool:
     Returns
     -------
     bool
-        For a format, whether it can be read or written; for a dependency, whether it is
-        installed.
+        For a format, whether it can be read or written and its dependency, if any, can
+        be imported; for a dependency, whether it is installed.
 
     Raises
     ------

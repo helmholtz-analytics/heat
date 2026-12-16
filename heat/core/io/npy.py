@@ -52,9 +52,9 @@ def load_npy_from_path(
     Raises
     ------
     TypeError
-        If ``path`` is not a string or ``split`` is not an integer.
+        If ``path`` is not a string or ``split`` is neither None nor an integer.
     ValueError
-        If ``path`` contains no ``.npy`` files.
+        If ``path`` contains no ``.npy`` files, or ``split`` is None on multiple processes.
     RuntimeError
         If there are more processes than files.
 

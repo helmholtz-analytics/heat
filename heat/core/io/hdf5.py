@@ -267,8 +267,8 @@ if _AVAILABLE:
         """
         Saves ``data`` to an HDF5 file.
 
-        Uses parallel I/O if h5py was built with MPI support, otherwise the processes write
-        one after another.
+        Uses parallel I/O if h5py was built with MPI support. Otherwise the processes write
+        split data one after another, and rank 0 alone writes data that is not split.
 
         Parameters
         ----------
@@ -332,7 +332,7 @@ if _AVAILABLE:
                 dset[slices] = data.larray.cpu() if is_split else data.larray[slices].cpu()
 
         # otherwise the writes have to be serialized: rank 0 creates the file and writes
-        # its own chunk, then hands a token around the ring
+        # its own chunk, then hands a token around the ring; unsplit data skips the ring
         else:
 
             def write_root() -> None:

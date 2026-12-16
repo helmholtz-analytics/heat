@@ -195,9 +195,10 @@ if _AVAILABLE:
         mode : str, optional
             File access mode, one of ``'w'``, ``'a'``, ``'r+'``.
         dimension_names : list or tuple or str, optional
-            Specifies the netCDF dimensions used when creating a variable. If the variable already
-            exists, names are ignored, but a list must still have one entry per data axis.
-            Defaults to ``"<variable>_dim_<axis>"`` for every axis.
+            Names of the netCDF dimensions of the variable, one per axis of ``data``. Only used
+            when the variable is created, i.e. ignored if it already exists. A list must have
+            one entry per axis even then; a str or tuple is only checked when the variable is
+            created. Defaults to ``"<variable>_dim_<axis>"`` for every axis.
         is_unlimited : bool, optional
             If True, every dimension created for this variable (i.e. doesn't already exist) is unlimited. Already
             existing limited dimensions cannot be changed to unlimited and vice versa.

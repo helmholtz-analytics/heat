@@ -359,21 +359,11 @@ if _AVAILABLE:
         processes try to write to the same chunk one will fail, unless the other finishes before
         the other starts.
 
-        To alleviate it we can define the chunk sizes ourselves. To do this we just get the lowest size of
-        the distributed axis, ex: split=0 with a (4,4) shape with a worldsize of 4 you would chunk it with (1,4).
-
-        A problem arises when a process gets a bigger chunk and interferes with another process. Example::
-
-            N_PROCS = 4
-            SHAPE = (9,10)
-            SPLIT = 0
-            CHUNKS => (2,10)
-
-        In this problem one process will have a write region of 3 rows and therefore be able to either not write
-        or overwrite what another process does therefore destroying the parallel write as it would at the end load
-        2 chunks to write 3 rows.
-        To counteract this we just set the chunk size in the split axis to 1. This allows for no overwrites but can
-        cripple write speeds and or even speed it up.
+        To avoid this, the chunk length along the split axis is the greatest common divisor of
+        the local lengths of all processes, so that every process' region starts and ends on a
+        chunk boundary. E.g. 9 rows on 4 processes are distributed as (3, 2, 2, 2), giving
+        chunks of 1 row. Unbalanced distributions can therefore lead to small chunks and slow
+        writes.
 
         Another problem with this approach is that we tell zarr to have full chunks, i.e. if the array has shape
         (10_000, 10_000) and we split it at axis=0 with 4 processes we have chunks of (2_500, 10_000). Zarr will

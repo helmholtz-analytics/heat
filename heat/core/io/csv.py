@@ -502,10 +502,10 @@ if _AVAILABLE:
         Raises
         ------
         TypeError
-            If ``func`` is not callable, ``path`` is not a string or ``split`` is not an
-            integer.
+            If ``func`` is not callable, ``path`` is not a string or ``split`` is neither
+            None nor an integer.
         ValueError
-            If ``path`` contains no ``.csv`` files.
+            If ``path`` contains no ``.csv`` files, or ``split`` is None on multiple processes.
         RuntimeError
             If there are more processes than files.
 
