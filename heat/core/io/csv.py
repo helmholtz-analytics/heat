@@ -12,9 +12,8 @@ import itertools
 import warnings
 
 import os
-from functools import reduce
 from math import log10
-from typing import Any, Callable, Iterable, List, Optional, Tuple, Type, Union
+from typing import Any, Callable, Iterable, List, Optional, Type, Union
 
 import numpy as np
 import torch
@@ -41,6 +40,10 @@ if is_installed("pandas"):
 
 #: File extensions handled by this module.
 EXTENSIONS = frozenset([".csv"])
+
+#: Rows parsed or formatted at once. Bounds the memory taken by the Python objects of a
+#: row, which is many times that of its values in a tensor.
+_BATCH_ROWS = 65536
 
 
 def load_csv(
@@ -169,20 +172,26 @@ def _parse_csv_lines(
     ValueError
         If a kept value is not a number, or the lines differ in their number of values.
     """
+    batches: List[torch.Tensor] = []
     rows: List[List[float]] = []
-    width = 0
+    width: Optional[int] = None
     for line in lines:
         # a line may still end in its terminator, whichever it is
         line = line.rstrip("\r\n")
         if not line:
             continue
         values = line.split(sep)
-        if rows and len(values) != width:
+        if width is None:
+            width = len(values)
+        elif len(values) != width:
             raise ValueError(f"expected {width} values per line, found {len(values)}: {line!r}")
-        width = len(values)
         rows.append([float(val) for val in values[columns]])
-    local = torch.tensor(rows, dtype=dtype.torch_type(), device=device.torch_device)
-    return local.reshape((len(rows), len(range(width)[columns])))
+        if len(rows) == _BATCH_ROWS:
+            batches.append(torch.tensor(rows, dtype=dtype.torch_type()))
+            rows = []
+    columns_kept = len(range(width or 0)[columns])
+    batches.append(torch.tensor(rows, dtype=dtype.torch_type()).reshape((len(rows), columns_kept)))
+    return torch.cat(batches).to(device.torch_device)
 
 
 def _load_csv_split_none(
@@ -197,7 +206,7 @@ def _load_csv_split_none(
     """Reads the whole CSV file on every process, see :func:`load_csv`."""
     with collective_errors(comm):
         # universal newlines: lines end in \n, \r\n or \r
-        with open(path, encoding=encoding) as f:
+        with open(path, encoding=encoding, errors="surrogateescape") as f:
             local = _parse_csv_lines(itertools.islice(f, header_lines, None), sep, dtype, device)
     return factories.array(local, split=None, device=device, comm=comm)
 
@@ -230,25 +239,35 @@ def _load_csv_split_0(
             # a line break in front of the file makes its first byte a line start
             chunk = (b"" if begin else b"\n") + f.read(end - max(begin - 1, 0))
         buffer = np.frombuffer(chunk, dtype=np.uint8)
-        before, at = buffer[:-1], buffer[1:]
-        is_start = (before == ord("\n")) | ((before == ord("\r")) & (at != ord("\n")))
-        starts = (np.flatnonzero(is_start) + begin).tolist()
+        # chunk[0] is the byte before `begin`, so chunk[i] is the byte in front of position
+        # begin + i; one comparison at a time keeps a single temporary of the chunk's size
+        breaks = np.flatnonzero(buffer[:-1] == ord("\n"))
+        returns = np.flatnonzero(buffer[:-1] == ord("\r"))
+        returns = returns[buffer[returns + 1] != ord("\n")]
+        starts = np.union1d(breaks, returns) + begin
 
     # first line start of every process, -1 if it has none, and its number of line starts
-    firsts = comm.allgather((starts[0] if starts else -1, len(starts)))
+    firsts = comm.allgather((int(starts[0]) if len(starts) else -1, len(starts)))
     skipped = header_lines - sum(count for _, count in firsts[: comm.rank])
     starts = starts[max(skipped, 0) :]
     # the last local line ends where the next process holding a line start begins its first
     stop = next((first for first, _ in firsts[comm.rank + 1 :] if first >= 0), file_size)
 
     with collective_errors(comm):
-        lines: List[str] = []
-        if starts:
+        lines: Iterable[str] = ()
+        if len(starts):
             with open(path, "rb") as f:
                 f.seek(end)
-                text = chunk[starts[0] - begin + 1 :] + f.read(stop - end)
-            bounds = [start - starts[0] for start in starts] + [len(text)]
-            lines = [text[a:b].decode(encoding) for a, b in zip(bounds[:-1], bounds[1:])]
+                tail = f.read(stop - end)
+            # every line but the last ends inside the chunk; the last one runs into the tail
+            bounds = starts - begin + 1
+            lines = itertools.chain(
+                (
+                    chunk[a:b].decode(encoding, "surrogateescape")
+                    for a, b in zip(bounds[:-1], bounds[1:])
+                ),
+                [(chunk[bounds[-1] :] + tail).decode(encoding, "surrogateescape")],
+            )
         local = _parse_csv_lines(lines, sep, dtype, device)
 
     columns = comm.allreduce(local.shape[1], op=MPI.MAX)
@@ -271,7 +290,7 @@ def _load_csv_split_1(
     """Reads a CSV file distributed by columns, see :func:`load_csv`."""
     with collective_errors(comm):
         # universal newlines: lines end in \n, \r\n or \r
-        with open(path, encoding=encoding) as f:
+        with open(path, encoding=encoding, errors="surrogateescape") as f:
             lines = itertools.islice(f, header_lines, None)
             # the first non-empty line tells how many columns there are to distribute
             first = next((line for line in lines if line.rstrip("\r\n")), "")
@@ -408,28 +427,35 @@ def save_csv(
         _, displs = data.counts_displs()
         offset = offset + displs[data.comm.rank] * (item_size + 1)
 
-    # Format all local rows before opening the file: MPI.File.Open and Close are collective,
-    # so a formatting error must not leave the other processes waiting in them.
-    rows: List[Tuple[int, bytes]] = []
-    with collective_errors(data.comm):
-        if (data.split is not None or data.comm.rank == 0) and data.larray.numel() > 0:
-            last = data.split != 1 or displs[data.comm.rank] + data.lshape[1] == data.shape[1]
-            for i, values in enumerate(data.larray.tolist()):
-                # if lshape is of the form (x,), then there will only be a single element per row
-                if data.ndim == 1:
-                    row = fmt % values
-                else:
-                    row = sep.join(fmt % value for value in values)
-                row = row + ("\n" if last else sep)
-                rows.append((offset + i * row_width, row.encode("utf-8")))
-
+    # MPI.File.Open and Close are collective: a formatting or write error is caught by
+    # collective_errors, so every process still reaches Close
     csv_out = MPI.File.Open(data.comm.handle, path, MPI.MODE_WRONLY | MPI.MODE_CREATE)
     try:
         with collective_errors(data.comm):
             if data.comm.rank == 0 and header:
                 csv_out.Write_at(0, header)
-            for row_offset, row_bytes in rows:
-                csv_out.Write_at(row_offset, row_bytes)
+            if (data.split is not None or data.comm.rank == 0) and data.larray.numel() > 0:
+                last = data.split != 1 or displs[data.comm.rank] + data.lshape[1] == data.shape[1]
+                for start in range(0, data.lshape[0], _BATCH_ROWS):
+                    rows: List[bytes] = []
+                    for values in data.larray[start : start + _BATCH_ROWS].tolist():
+                        # 1-D data has a single value per row
+                        if data.ndim == 1:
+                            row = fmt % values
+                        else:
+                            row = sep.join(fmt % value for value in values)
+                        rows.append((row + ("\n" if last else sep)).encode("utf-8"))
+                    position = offset + start * row_width
+                    if data.split == 1:
+                        # every row holds only this process' columns, the rows are not adjacent
+                        for i, row_bytes in enumerate(rows):
+                            csv_out.Write_at(position + i * row_width, row_bytes)
+                    else:
+                        # adjacent rows: a row longer than row_width is overwritten by the next,
+                        # as with one write per row
+                        csv_out.Write_at(
+                            position, b"".join(row[:row_width] for row in rows[:-1]) + rows[-1]
+                        )
     finally:
         csv_out.Close()
     data.comm.Barrier()

@@ -180,6 +180,76 @@ class TestCSV(IOTestCase):
                     ht.load_csv(path, header_lines=1, sep="§", split=split)
         comm.Barrier()
 
+    def test_load_csv_skips_undecodable_header_for_every_split(self):
+        """Header lines are skipped without being decoded strictly, whatever the split."""
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        path = os.path.join(folder, "latin1_header.csv")
+        expected = np.arange(4 * comm.size + 2, dtype=np.float32).reshape((-1, 2))
+        if comm.rank == 0:
+            with open(path, "wb") as handle:
+                handle.write("größe,breite\n".encode("latin-1"))
+                handle.writelines(f"{a},{b}\n".encode() for a, b in expected)
+        comm.Barrier()
+        for split in (None, 0, 1):
+            with self.subTest(split=split):
+                loaded = ht.load_csv(path, header_lines=1, split=split)
+                _, lshape, _ = comm.chunk(expected.shape, split)
+                self.assertEqual(loaded.split, split)
+                self.assertEqual(loaded.lshape, lshape)
+                np.testing.assert_array_equal(loaded.numpy(), expected)
+                # an undecodable byte in the data is not a number, for every split
+                with self.assertRaisesRegex(ValueError, "could not convert"):
+                    ht.load_csv(path, header_lines=0, split=split)
+        comm.Barrier()
+
+    def test_load_csv_batches_parse_the_same_values(self):
+        """Parsing in small batches gives the same array as parsing all lines at once."""
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        path = os.path.join(folder, "batches.csv")
+        expected = np.arange(11 * comm.size * 3, dtype=np.float32).reshape((-1, 3))
+        if comm.rank == 0:
+            np.savetxt(path, expected, delimiter=",", fmt="%g")
+        comm.Barrier()
+        with patch.object(ht.core.io.csv, "_BATCH_ROWS", 2):
+            for split in (None, 0, 1):
+                with self.subTest(split=split):
+                    loaded = ht.load_csv(path, split=split)
+                    _, lshape, _ = comm.chunk(expected.shape, split)
+                    self.assertEqual(loaded.split, split)
+                    self.assertEqual(loaded.lshape, lshape)
+                    np.testing.assert_array_equal(loaded.numpy(), expected)
+        comm.Barrier()
+
+    def test_save_csv_batches_write_the_same_bytes(self):
+        """Writing in small batches gives the same file as writing all rows at once."""
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        rng = np.random.default_rng(3)
+        cases = {
+            "negative": rng.uniform(-5, 5, (7 * comm.size + 3, 3)).astype(np.float32),
+            "integer": rng.integers(-1000, 1000, (5 * comm.size + 1, 4)),
+            # values below 0.1 print wider than the computed row width, so that rows overlap
+            "narrow": rng.uniform(-0.05, 0.05, (6 * comm.size + 1, 2)),
+        }
+        for name, values in cases.items():
+            for split in (None, 0, 1):
+                if name == "narrow" and split is not None:
+                    # which of two overlapping rows of different processes wins depends on
+                    # the order of their writes
+                    continue
+                with self.subTest(case=name, split=split):
+                    data = ht.array(values, split=split)
+                    whole = os.path.join(folder, f"{name}_{split}_whole.csv")
+                    batched = os.path.join(folder, f"{name}_{split}_batched.csv")
+                    ht.save_csv(data, whole, header_lines=["# header"])
+                    with patch.object(ht.core.io.csv, "_BATCH_ROWS", 2):
+                        ht.save_csv(data, batched, header_lines=["# header"])
+                    with open(whole, "rb") as one, open(batched, "rb") as other:
+                        self.assertEqual(one.read(), other.read())
+        comm.Barrier()
+
     def test_load_csv_parse_error_raises_on_every_rank(self):
         """A value that cannot be parsed on one process raises on all of them, for any split."""
         folder, tmpdir = self.get_tmpdir()
