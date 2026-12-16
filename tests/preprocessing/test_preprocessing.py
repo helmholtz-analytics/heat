@@ -1,4 +1,5 @@
 import heat as ht
+import numpy as np
 from mpi4py import MPI
 
 from heat.testing.basic_test import TestCase
@@ -15,6 +16,68 @@ def _generate_test_data_set(n_data_points, n_features, split, dtype=ht.float32):
     sigma[-1] = 1e-9
     sigma[-2] = 1e-9
     return ht.random.normal(mu, sigma, shape=(n_data_points, n_features), split=split, dtype=dtype)
+
+
+# (nan_index, zero_index) pairs along the distributed axis of length n: both on the first rank,
+# both on the last rank, and on the first and last rank in both orders.
+def _nan_zero_layouts(n):
+    return [(0, 1), (n - 2, n - 1), (0, n - 1), (n - 1, 0)]
+
+
+# tolerance used by the scalers to detect an (almost) zero scale, see heat/preprocessing/preprocessing.py
+def _np_tol(dtype):
+    return 1e-7 if dtype == np.float32 else 1e-14
+
+
+# per-element zero-scale fallback (as scikit-learn's _handle_zeros_in_scale): almost-zero entries
+# become 1, NaN entries stay NaN
+def _np_handle_zeros(scale, dtype):
+    return np.where(np.abs(scale) < _np_tol(dtype), 1.0, scale)
+
+
+# data with one NaN entry in feature nan_col (row nan_row) and a constant feature const_col
+def _nan_and_constant_feature_data(n_rows, n_features, nan_row, nan_col, const_col, const, dtype):
+    x = np.random.default_rng(42).standard_normal((n_rows, n_features)).astype(dtype)
+    x[:, const_col] = const
+    x[nan_row, nan_col] = np.nan
+    return x
+
+
+# checks a featurewise scaler on data with a NaN feature next to a constant feature, for all
+# relevant rank layouts, both split axes and float32/float64. The constant feature and all clean
+# features are compared with NumPy. The NaN feature itself is only checked if check_nan_feature is
+# set: whether it comes out NaN depends on NaN propagation in the reduction used by the scaler
+# (distributed max/min, see #2724, and percentile), not on the zero-scale fallback tested here.
+def _check_featurewise_scaler_nan_and_constant(
+    test, make_scaler, np_transform, const, check_nan_feature=True
+):
+    size = MPI.COMM_WORLD.Get_size()
+    n_rows, n_features = 2 * size + 1, 2 * size
+    for dtype, ht_dtype in [(np.float32, ht.float32), (np.float64, ht.float64)]:
+        for split in [0, 1]:
+            for nan_col, const_col in _nan_zero_layouts(n_features):
+                for nan_row in [0, n_rows - 1]:
+                    with test.subTest(
+                        dtype=dtype, split=split, nan_col=nan_col, const_col=const_col, nan_row=nan_row
+                    ):
+                        x_np = _nan_and_constant_feature_data(
+                            n_rows, n_features, nan_row, nan_col, const_col, const, dtype
+                        )
+                        X = ht.array(x_np, split=split, dtype=ht_dtype)
+                        Y = make_scaler().fit_transform(X)
+                        expected = np_transform(x_np.astype(np.float64), dtype)
+                        test.assertEqual(Y.split, X.split)
+                        test.assertEqual(Y.lshape, X.lshape)
+                        test.assertEqual(Y.dtype, ht_dtype)
+                        y_np = Y.numpy()
+                        # the constant feature gets the fallback scale 1 and is not NaN
+                        test.assertFalse(np.isnan(y_np[:, const_col]).any())
+                        clean = [c for c in range(n_features) if c != nan_col]
+                        np.testing.assert_allclose(
+                            y_np[:, clean], expected[:, clean], rtol=1e-5, atol=1e-5
+                        )
+                        if check_nan_feature:
+                            test.assertTrue(np.isnan(y_np[:, nan_col]).all())
 
 
 class TestStandardScaler(TestCase):
@@ -73,6 +136,16 @@ class TestStandardScaler(TestCase):
             scaler.fit(ht.zeros((10, 10, 10), dtype=ht.float32))
         with self.assertRaises(TypeError):
             scaler.fit(ht.zeros(10, 10, dtype=ht.int32))
+
+    def test_StandardScaler_nan_and_constant_feature(self):
+        # a constant feature must get the fallback scale even if another feature contains NaN
+        def np_transform(x, dtype):
+            scale = _np_handle_zeros(x.var(axis=0), dtype)
+            return (x - x.mean(axis=0)) / np.sqrt(scale)
+
+        _check_featurewise_scaler_nan_and_constant(
+            self, ht.preprocessing.StandardScaler, np_transform, const=5.0
+        )
 
 
 class TestMinMaxScaler(TestCase):
@@ -137,6 +210,16 @@ class TestMinMaxScaler(TestCase):
         with self.assertRaises(TypeError):
             scaler.fit(ht.zeros(10, 10, dtype=ht.int32))
 
+    def test_MinMaxScaler_nan_and_constant_feature(self):
+        def np_transform(x, dtype):
+            data_min = x.min(axis=0)
+            scale = _np_handle_zeros(x.max(axis=0) - data_min, dtype)
+            return (x - data_min) / scale
+
+        _check_featurewise_scaler_nan_and_constant(
+            self, ht.preprocessing.MinMaxScaler, np_transform, const=5.0, check_nan_feature=False
+        )
+
 
 class TestNormalizer(TestCase):
     def test_Normalizer(self):
@@ -178,6 +261,36 @@ class TestNormalizer(TestCase):
             scaler.transform(ht.zeros((10, 10, 10), dtype=ht.float32))
         with self.assertRaises(TypeError):
             scaler.transform(ht.zeros(10, 10, dtype=ht.int32))
+
+    def test_Normalizer_nan_and_zero_row(self):
+        # an all-zero row must get the fallback norm 1 even if another row contains NaN
+        size = MPI.COMM_WORLD.Get_size()
+        n_rows, n_features = 2 * size + 1, 2 * size
+        for dtype, ht_dtype in [(np.float32, ht.float32), (np.float64, ht.float64)]:
+            for split in [0, 1]:
+                for nan_row, zero_row in _nan_zero_layouts(n_rows):
+                    for nan_col in [0, n_features - 1]:
+                        with self.subTest(
+                            dtype=dtype, split=split, nan_row=nan_row, zero_row=zero_row, nan_col=nan_col
+                        ):
+                            x_np = np.random.default_rng(42).standard_normal((n_rows, n_features))
+                            x_np = x_np.astype(dtype)
+                            x_np[zero_row] = 0.0
+                            x_np[nan_row, nan_col] = np.nan
+                            X = ht.array(x_np, split=split, dtype=ht_dtype)
+                            Y = ht.preprocessing.Normalizer().fit_transform(X)
+                            x64 = x_np.astype(np.float64)
+                            norms = np.sqrt((x64**2).sum(axis=1, keepdims=True))
+                            expected = x64 / _np_handle_zeros(norms, dtype)
+                            self.assertEqual(Y.split, X.split)
+                            self.assertEqual(Y.lshape, X.lshape)
+                            self.assertEqual(Y.dtype, ht_dtype)
+                            y_np = Y.numpy()
+                            np.testing.assert_array_equal(y_np[zero_row], np.zeros(n_features))
+                            self.assertTrue(np.isnan(y_np[nan_row]).all())
+                            np.testing.assert_allclose(
+                                y_np, expected, rtol=1e-5, atol=1e-5, equal_nan=True
+                            )
 
 
 class TestMaxAbsScaler(TestCase):
@@ -231,6 +344,14 @@ class TestMaxAbsScaler(TestCase):
             scaler.fit(ht.zeros((10, 10, 10), dtype=ht.float32))
         with self.assertRaises(TypeError):
             scaler.fit(ht.zeros(10, 10, dtype=ht.int32))
+
+    def test_MaxAbsScaler_nan_and_zero_feature(self):
+        def np_transform(x, dtype):
+            return x / _np_handle_zeros(np.abs(x).max(axis=0), dtype)
+
+        _check_featurewise_scaler_nan_and_constant(
+            self, ht.preprocessing.MaxAbsScaler, np_transform, const=0.0, check_nan_feature=False
+        )
 
 
 class TestRobustScaler(TestCase):
@@ -368,3 +489,12 @@ class TestRobustScaler(TestCase):
             Y = scaler.transform(X)
             Y = scaler.inverse_transform(Y)
             self.assertTrue(ht.allclose(X, Y, atol=atol_inv))
+
+    def test_RobustScaler_nan_and_constant_feature(self):
+        def np_transform(x, dtype):
+            iqr = np.percentile(x, 75.0, axis=0) - np.percentile(x, 25.0, axis=0)
+            return (x - np.median(x, axis=0)) / _np_handle_zeros(iqr, dtype)
+
+        _check_featurewise_scaler_nan_and_constant(
+            self, ht.preprocessing.RobustScaler, np_transform, const=5.0, check_nan_feature=False
+        )
