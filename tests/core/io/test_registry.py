@@ -15,10 +15,17 @@ class TestRegistry(TestCase):
 
     def setUp(self):
         self._saved = dict(_registry._REGISTRY)
+        self._saved_methods = {
+            name: method for name, method in vars(ht.DNDarray).items() if name.startswith("save_")
+        }
 
     def tearDown(self):
         _registry._REGISTRY.clear()
         _registry._REGISTRY.update(self._saved)
+        for name in [name for name in vars(ht.DNDarray) if name.startswith("save_")]:
+            delattr(ht.DNDarray, name)
+        for name, method in self._saved_methods.items():
+            setattr(ht.DNDarray, name, method)
 
     def test_builtin_formats_are_registered(self):
         formats = _registry.registered_formats()
@@ -151,9 +158,33 @@ class TestRegistry(TestCase):
         with self.assertRaisesRegex(ValueError, "does not support saving"):
             _registry.handler_for_path("data.heatreadonly", "save")
 
+    def test_reregistering_unbinds_save_method(self):
+        """Re-registering without a usable saver removes the method the registry bound."""
+
+        def save_tmp(data, path):
+            pass
+
+        for unusable in ({"saver": None}, {"saver": save_tmp, "dependency": "heat_no_such_module_xyz"}):
+            with self.subTest(**unusable):
+                _registry.register_format("heat_tmp", {".heattmp"}, saver=save_tmp)
+                self.assertIs(ht.DNDarray.save_heat_tmp, save_tmp)
+                _registry.register_format("heat_tmp", {".heattmp"}, **unusable)
+                self.assertFalse(hasattr(ht.DNDarray, "save_heat_tmp"))
+
+    def test_reregistering_keeps_save_method_not_bound_by_registry(self):
+        def save_registered(data, path):
+            pass
+
+        def save_manual(data, path):
+            pass
+
+        _registry.register_format("heat_tmp", {".heattmp"}, saver=save_registered)
+        ht.DNDarray.save_heat_tmp = save_manual
+        _registry.register_format("heat_tmp", {".heattmp"}, saver=None)
+        self.assertIs(ht.DNDarray.save_heat_tmp, save_manual)
+
     def test_reregistering_rebinds_save_method(self):
         """`DNDarray.save_<format>` follows the saver of the latest registration."""
-        self.addCleanup(setattr, ht.DNDarray, "save_csv", ht.DNDarray.save_csv)
         calls = []
 
         def save_csv(data, path, sep=","):

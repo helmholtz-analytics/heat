@@ -83,7 +83,8 @@ def register_format(
         Reads a file of this format.
     saver : Callable[..., None], optional
         Writes a file of this format, with the data as first argument. It is also bound
-        as the method ``DNDarray.save_<name>``, if ``dependency`` is installed.
+        as the method ``DNDarray.save_<name>``, if ``dependency`` is installed. Otherwise
+        a method bound by a previous registration of ``name`` is removed.
 
     Returns
     -------
@@ -114,9 +115,18 @@ def register_format(
                 f"{sorted(other.extensions & spec.extensions)} are already claimed by "
                 f"format {other.name!r}"
             )
+    previous = _REGISTRY.get(name)
     _REGISTRY[name] = spec
+    method = f"save_{name}"
     if saver is not None and (dependency is None or is_installed(dependency)):
-        setattr(DNDarray, f"save_{name}", saver)
+        setattr(DNDarray, method, saver)
+    elif (
+        previous is not None
+        and previous.saver is not None
+        and vars(DNDarray).get(method) is previous.saver
+    ):
+        # the method bound by the previous registration would bypass the new one
+        delattr(DNDarray, method)
     return spec
 
 
