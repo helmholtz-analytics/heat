@@ -423,6 +423,22 @@ class TestZarrFormat(IOTestCase):
         np.testing.assert_array_equal(loaded.numpy(), expected)
         ht.MPI_WORLD.Barrier()
 
+    def test_zarr_path_without_extension(self):
+        """The direct Zarr API does not require a ``.zarr`` extension."""
+        folder, tmpdir = self.get_tmpdir()
+        expected = np.arange(12, dtype=np.float32).reshape((4, 3))
+        for suffix in ("", ".bin"):
+            for split in (None, 0):
+                with self.subTest(suffix=suffix, split=split):
+                    path = os.path.join(folder, f"data_{split}{suffix}")
+                    ht.save_zarr(ht.array(expected, split=split), path)
+                    loaded = ht.load_zarr(path, split=split)
+                    _, lshape, _ = ht.MPI_WORLD.chunk(expected.shape, split)
+                    self.assertEqual(loaded.split, split)
+                    self.assertEqual(loaded.lshape, lshape)
+                    np.testing.assert_array_equal(loaded.numpy(), expected)
+        ht.MPI_WORLD.Barrier()
+
     def test_save_zarr_chunks_align_with_rank_boundaries(self):
         """Every rank's slab along the split axis starts and ends on a chunk boundary."""
         import zarr
@@ -449,10 +465,8 @@ class TestZarrFormat(IOTestCase):
 
         with self.assertRaises(TypeError):
             ht.load_zarr(None)
-        with self.assertRaises(ValueError):
-            ht.load_zarr("data.npy")
-        with self.assertRaises(ValueError):
-            ht.load_zarr("", "")
+        with self.assertRaises(TypeError):
+            ht.load_zarr("", split="0")
         with self.assertRaises(ValueError):
             ht.load_zarr("", device=1)
         with self.assertRaises(TypeError):
@@ -466,8 +480,10 @@ class TestZarrFormat(IOTestCase):
 
         with self.assertRaises(TypeError):
             ht.save_zarr(None, None)
-        with self.assertRaises(ValueError):
-            ht.save_zarr(None, "data.npy")
+        with self.assertRaises(TypeError):
+            ht.save_zarr(None, self.ZARR_TEMP_PATH)
+        with self.assertRaises(TypeError):
+            ht.save_zarr(ht.arange(3), 1)
 
         comm = ht.MPI_WORLD
         if comm.rank == 0:

@@ -3,18 +3,18 @@
 Each format module registers itself here, so that :func:`heat.core.io.io.load` and
 :func:`heat.core.io.io.save` can dispatch on the file extension without knowing about
 any format in particular. Formats register even when the third-party library they need
-is missing -- with ``loader``/``saver`` left as ``None`` -- so that loading a recognized
-extension reports the missing dependency rather than claiming the extension is unknown.
+is missing, so that loading a recognized extension reports the missing dependency rather
+than claiming the extension is unknown.
 """
 
 from __future__ import annotations
 
 import dataclasses
-from typing import Callable, Dict, FrozenSet, Iterable, List, NoReturn, Optional
+import os
+from typing import Callable, Dict, FrozenSet, Iterable, List, Literal, Optional, Union, overload
 
 from .._config import OPTIONAL_DEPENDENCIES, is_installed, optional_import, require_dependency
 from ..dndarray import DNDarray
-from .utils import extension_of
 
 
 Loader = Callable[..., DNDarray]
@@ -37,11 +37,9 @@ class FormatSpec:
     dependency : str, optional
         Import name of the third-party package the format needs, if any.
     loader : Callable[..., DNDarray], optional
-        Reads a file of this format. ``None`` if the format cannot be read, or if its
-        dependency is unavailable.
+        Reads a file of this format. ``None`` if the format cannot be read.
     saver : Callable[..., None], optional
-        Writes a file of this format. ``None`` if the format cannot be written, or if its
-        dependency is unavailable.
+        Writes a file of this format. ``None`` if the format cannot be written.
 
     Examples
     --------
@@ -84,7 +82,8 @@ def register_format(
     loader : Callable[..., DNDarray], optional
         Reads a file of this format.
     saver : Callable[..., None], optional
-        Writes a file of this format.
+        Writes a file of this format, with the data as first argument. It is also bound
+        as the method ``DNDarray.save_<name>``, if ``dependency`` is installed.
 
     Returns
     -------
@@ -116,6 +115,8 @@ def register_format(
                 f"format {other.name!r}"
             )
     _REGISTRY[name] = spec
+    if saver is not None and (dependency is None or is_installed(dependency)):
+        setattr(DNDarray, f"save_{name}", saver)
     return spec
 
 
@@ -164,7 +165,7 @@ def supports(name: str) -> bool:
     ``name`` is either a registered format (``"hdf5"``, ``"netcdf"``, ``"zarr"``,
     ``"csv"``, ...) or the import name of one of Heat's optional dependencies
     (``"h5py"``, ``"pandas"``, ...). This supersedes the per-format ``supports_*()``
-    functions.
+    functions. A dependency that is installed but fails to import is not usable.
 
     Parameters
     ----------
@@ -175,7 +176,7 @@ def supports(name: str) -> bool:
     -------
     bool
         For a format, whether it can be read or written and its dependency, if any, can
-        be imported; for a dependency, whether it is installed.
+        be imported; for a dependency, whether it can be imported.
 
     Raises
     ------
@@ -193,7 +194,7 @@ def supports(name: str) -> bool:
             spec.dependency is None or optional_import(spec.dependency) is not None
         )
     if name in OPTIONAL_DEPENDENCIES:
-        return is_installed(name)
+        return optional_import(name) is not None
     raise ValueError(
         f"unknown format or dependency {name!r}; known formats are {sorted(_REGISTRY)}"
     )
@@ -216,104 +217,44 @@ def available_formats() -> Dict[str, bool]:
     return {name: supports(name) for name in _REGISTRY}
 
 
-def spec_for_path(path: str) -> FormatSpec:
+@overload
+def handler_for_path(path: str, direction: Literal["load"]) -> Loader: ...
+@overload
+def handler_for_path(path: str, direction: Literal["save"]) -> Saver: ...
+
+
+def handler_for_path(path: str, direction: Literal["load", "save"]) -> Union[Loader, Saver]:
     """
-    Returns the format registered for the extension of ``path``.
+    Returns the function that loads or saves files with the extension of ``path``.
 
     Parameters
     ----------
     path : str
-        Path whose extension selects the format.
+        Path whose extension selects the format. A trailing slash is ignored.
+    direction : {"load", "save"}
+        Whether the loader or the saver of the format is requested.
 
     Returns
     -------
-    FormatSpec
-        The specification of the format claiming the extension.
+    Callable
+        The loader or saver of the format.
 
     Raises
     ------
     ValueError
-        If no registered format claims the extension.
-    """
-    extension = extension_of(path)
-    for spec in _REGISTRY.values():
-        if extension in spec.extensions:
-            return spec
-    raise ValueError(f"Unsupported file extension {extension}")
-
-
-def _raise_unavailable(spec: FormatSpec, verb: str) -> NoReturn:
-    """
-    Raises the error explaining why ``spec`` cannot be used for ``verb``.
-
-    Parameters
-    ----------
-    spec : FormatSpec
-        The format that lacks the requested loader or saver.
-    verb : str
-        Either ``"loading"`` or ``"saving"``, used in the error message.
-
-    Raises
-    ------
-    ValueError
-        If the format does not support the requested direction.
+        If no registered format claims the extension, or the format does not support
+        ``direction``.
     RuntimeError
-        If the format's optional dependency is unavailable.
+        If the format's optional dependency cannot be imported.
     """
+    extension = os.path.splitext(os.path.normpath(path))[1].strip().lower()
+    spec = next((spec for spec in _REGISTRY.values() if extension in spec.extensions), None)
+    if spec is None:
+        raise ValueError(f"Unsupported file extension {extension}")
     if spec.dependency is not None:
         require_dependency(spec.dependency)
-    raise ValueError(f"the {spec.name} format does not support {verb}")
-
-
-def loader_for_path(path: str) -> Loader:
-    """
-    Returns the function that loads files with the extension of ``path``.
-
-    Parameters
-    ----------
-    path : str
-        Path whose extension selects the format.
-
-    Returns
-    -------
-    Callable[..., DNDarray]
-        The loader of the format.
-
-    Raises
-    ------
-    ValueError
-        If no registered format claims the extension, or the format cannot be read.
-    RuntimeError
-        If the format's optional dependency is unavailable.
-    """
-    spec = spec_for_path(path)
-    if spec.loader is None:
-        _raise_unavailable(spec, "loading")
-    return spec.loader
-
-
-def saver_for_path(path: str) -> Saver:
-    """
-    Returns the function that saves files with the extension of ``path``.
-
-    Parameters
-    ----------
-    path : str
-        Path whose extension selects the format.
-
-    Returns
-    -------
-    Callable[..., None]
-        The saver of the format.
-
-    Raises
-    ------
-    ValueError
-        If no registered format claims the extension, or the format cannot be written.
-    RuntimeError
-        If the format's optional dependency is unavailable.
-    """
-    spec = spec_for_path(path)
-    if spec.saver is None:
-        _raise_unavailable(spec, "saving")
-    return spec.saver
+    handler = spec.loader if direction == "load" else spec.saver
+    if handler is None:
+        verb = "loading" if direction == "load" else "saving"
+        raise ValueError(f"the {spec.name} format does not support {verb}")
+    return handler

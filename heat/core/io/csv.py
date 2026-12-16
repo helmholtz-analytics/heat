@@ -17,19 +17,20 @@ from typing import Any, Callable, Iterable, List, Optional, Type, Union
 import numpy as np
 import torch
 
-from .. import devices
 from .. import factories
 from .. import types
 from .._config import is_installed, require_dependency
-from ..communication import Communication, MPI, sanitize_comm
+from ..communication import Communication, MPI
 from ..devices import Device
 from ..dndarray import DNDarray
 from ..statistics import max as smax, min as smin
 from ..types import datatype
-from ._registry import register_format
-from .utils import load_from_folder
+from ._registry import register_format, supports
+from .utils import load_from_folder, sanitize_load_args, sanitize_save_args
 
 __all__ = ["load_csv", "save_csv", "supports_pandas"]
+if is_installed("pandas"):
+    __all__.append("load_csv_from_folder")
 
 #: File extensions handled by this module.
 EXTENSIONS = frozenset([".csv"])
@@ -113,8 +114,6 @@ def load_csv(
     [2/3] (35, 4)
     [3/3] (35, 4)
     """
-    if not isinstance(path, str):
-        raise TypeError(f"path must be str, not {type(path)}")
     if not isinstance(sep, str):
         raise TypeError(f"separator must be str, not {type(sep)}")
     if not isinstance(header_lines, int):
@@ -122,11 +121,8 @@ def load_csv(
     if split not in [None, 0, 1]:
         raise ValueError(f"split must be in [None, 0, 1], but is {split}")
 
-    # infer the type and communicator for the loaded array
+    device, comm = sanitize_load_args(path, split, device, comm)
     dtype = types.canonical_heat_type(dtype)
-    # determine the comm and device the data will be placed on
-    device = devices.sanitize_device(device)
-    comm = sanitize_comm(comm)
 
     file_size = os.stat(path).st_size
     rank = comm.rank
@@ -335,8 +331,7 @@ def save_csv(
     2,3
     4,5
     """
-    if not isinstance(path, str):
-        raise TypeError(f"path must be str, not {type(path)}")
+    sanitize_save_args(data, path)
     if not isinstance(sep, str):
         raise TypeError(f"separator must be str, not {type(sep)}")
     # check this to allow None
@@ -434,12 +429,9 @@ def save_csv(
     data.comm.handle.Barrier()
 
 
-_AVAILABLE = is_installed("pandas")
-
-
 def supports_pandas() -> bool:
     """
-    Returns ``True`` if pandas is installed, ``False`` otherwise.
+    Returns ``True`` if pandas can be imported, ``False`` otherwise.
 
     .. deprecated:: 1.10.0
         Use :func:`heat.io.supports` instead, e.g. ``ht.io.supports("pandas")``.
@@ -447,7 +439,7 @@ def supports_pandas() -> bool:
     Returns
     -------
     bool
-        Whether pandas is installed.
+        Whether pandas can be imported.
     """
     warnings.warn(
         "supports_pandas() is deprecated and will be removed in a future release; "
@@ -455,98 +447,95 @@ def supports_pandas() -> bool:
         DeprecationWarning,
         stacklevel=2,
     )
-    return _AVAILABLE
+    return supports("pandas")
 
 
-if _AVAILABLE:
-    __all__.append("load_csv_from_folder")
+def load_csv_from_folder(
+    path: str,
+    dtype: Type[datatype] = types.int32,
+    split: Optional[int] = 0,
+    device: Optional[Union[str, Device]] = None,
+    comm: Optional[Communication] = None,
+    func: Optional[Callable[[Any], Any]] = None,
+) -> DNDarray:
+    """
+    Loads all ``.csv`` files in a directory into one DNDarray.
 
-    def load_csv_from_folder(
-        path: str,
-        dtype: Type[datatype] = types.int32,
-        split: Optional[int] = 0,
-        device: Optional[Union[str, Device]] = None,
-        comm: Optional[Communication] = None,
-        func: Optional[Callable[[Any], Any]] = None,
-    ) -> DNDarray:
-        """
-        Loads all ``.csv`` files in a directory into one DNDarray.
+    The files are sorted by name and distributed over the processes, so every process
+    reads only its own files with :func:`pandas.read_csv`. The arrays are then
+    concatenated along ``split``, which is also the split axis of the result. Requires
+    pandas.
 
-        The files are sorted by name and distributed over the processes, so every process
-        reads only its own files with :func:`pandas.read_csv`. The arrays are then
-        concatenated along ``split``, which is also the split axis of the result. Requires
-        pandas.
+    Parameters
+    ----------
+    path : str
+        Path to the directory in which the ``.csv`` files are located.
+    dtype : datatype, optional
+        Data type of the resulting array. Default is ``ht.int32``.
+    split : int or None, optional
+        Axis along which the loaded arrays are concatenated and distributed. Default is 0.
+        On a single process, ``None`` flattens the inputs before concatenating.
+    device : str or Device, optional
+        The device id on which to place the data, defaults to globally set default device.
+    comm : Communication, optional
+        The communication to use for the data distribution, defaults to global default.
+    func : Callable, optional
+        Applied to the :class:`pandas.DataFrame` read from each file before it is added
+        to the array; must return a ``DataFrame``.
 
-        Parameters
-        ----------
-        path : str
-            Path to the directory in which the ``.csv`` files are located.
-        dtype : datatype, optional
-            Data type of the resulting array. Default is ``ht.int32``.
-        split : int or None, optional
-            Axis along which the loaded arrays are concatenated and distributed. Default is 0.
-            On a single process, ``None`` flattens the inputs before concatenating.
-        device : str or Device, optional
-            The device id on which to place the data, defaults to globally set default device.
-        comm : Communication, optional
-            The communication to use for the data distribution, defaults to global default.
-        func : Callable, optional
-            Applied to the :class:`pandas.DataFrame` read from each file before it is added
-            to the array; must return a ``DataFrame``.
+    Returns
+    -------
+    DNDarray
+        The concatenated data, split along ``split``.
 
-        Returns
-        -------
-        DNDarray
-            The concatenated data, split along ``split``.
+    Raises
+    ------
+    TypeError
+        If ``func`` is not callable, ``path`` is not a string or ``split`` is neither
+        None nor an integer.
+    ValueError
+        If ``path`` contains no ``.csv`` files, or ``split`` is None on multiple processes.
+    RuntimeError
+        If there are more processes than files.
 
-        Raises
-        ------
-        TypeError
-            If ``func`` is not callable, ``path`` is not a string or ``split`` is neither
-            None nor an integer.
-        ValueError
-            If ``path`` contains no ``.csv`` files, or ``split`` is None on multiple processes.
-        RuntimeError
-            If there are more processes than files.
+    See Also
+    --------
+    :func:`load_csv` : Loads data from a single CSV file.
+    :func:`load_npy_from_path` : Loads multiple .npy files into one DNDarray.
 
-        See Also
-        --------
-        :func:`load_csv` : Loads data from a single CSV file.
-        :func:`load_npy_from_path` : Loads multiple .npy files into one DNDarray.
+    Examples
+    --------
+    Assuming ``csv_dir`` holds four files, each with a header line ``a,b`` and three
+    rows of data:
 
-        Examples
-        --------
-        Assuming ``csv_dir`` holds four files, each with a header line ``a,b`` and three
-        rows of data:
+    >>> a = ht.load_csv_from_folder("csv_dir", split=0)
+    >>> a.shape
+    [0/1] (12, 2)
+    [1/1] (12, 2)
+    >>> b = ht.load_csv_from_folder("csv_dir", split=0, func=lambda df: df[["b"]])
+    >>> b.shape
+    [0/1] (12, 1)
+    [1/1] (12, 1)
+    """
+    if (func is not None) and not callable(func):
+        raise TypeError("func needs to be a callable function or None")
 
-        >>> a = ht.load_csv_from_folder("csv_dir", split=0)
-        >>> a.shape
-        [0/1] (12, 2)
-        [1/1] (12, 2)
-        >>> b = ht.load_csv_from_folder("csv_dir", split=0, func=lambda df: df[["b"]])
-        >>> b.shape
-        [0/1] (12, 1)
-        [1/1] (12, 1)
-        """
-        if (func is not None) and not callable(func):
-            raise TypeError("func needs to be a callable function or None")
+    pandas = require_dependency("pandas")
 
-        pandas = require_dependency("pandas")
+    def reader(file_path: str) -> np.ndarray:
+        frame = pandas.read_csv(file_path)
+        return np.asarray(func(frame) if func is not None else frame)
 
-        def reader(file_path: str) -> np.ndarray:
-            frame = pandas.read_csv(file_path)
-            return np.asarray(func(frame) if func is not None else frame)
-
-        return load_from_folder(
-            path,
-            pattern="*.csv",
-            reader=reader,
-            format_name=".csv",
-            dtype=dtype,
-            split=split,
-            device=device,
-            comm=comm,
-        )
+    return load_from_folder(
+        path,
+        pattern="*.csv",
+        reader=reader,
+        format_name=".csv",
+        dtype=dtype,
+        split=split,
+        device=device,
+        comm=comm,
+    )
 
 
 register_format("csv", EXTENSIONS, loader=load_csv, saver=save_csv)

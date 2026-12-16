@@ -144,11 +144,12 @@ class TestIOSurface(TestCase):
         self.assertEqual(dtype, "float64")
 
     def test_dndarray_save_methods_cover_every_writable_format(self):
-        """Every format with a saver gets a `DNDarray.save_<format>` method."""
+        """Every installed format with a saver gets it as `DNDarray.save_<format>`."""
         for name, spec in ht.io.registered_formats().items():
-            if spec.saver is not None:
+            if spec.saver is not None and (spec.dependency is None or is_installed(spec.dependency)):
                 with self.subTest(format=name):
-                    self.assertTrue(hasattr(ht.DNDarray, f"save_{name}"))
+                    self.assertIs(getattr(ht.DNDarray, f"save_{name}"), spec.saver)
+        self.assertIs(ht.DNDarray.save, ht.save)
 
     def test_behaviour_without_any_optional_dependency(self):
         """Heat must degrade cleanly when h5py/netCDF4/zarr/pandas are all absent.

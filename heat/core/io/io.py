@@ -9,8 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..dndarray import DNDarray
-from ._registry import loader_for_path, saver_for_path
-from .utils import sanitize_path
+from ._registry import handler_for_path
 
 __all__ = [
     "load",
@@ -72,8 +71,9 @@ def load(path: str, *args: Any, **kwargs: Any) -> DNDarray:
               [ 1.0000,  2.7183,  7.3891, 20.0855, 54.5981],
               [ 1.0000,  2.7183,  7.3891, 20.0855, 54.5981]], dtype=ht.float32, device=cpu:0, split=0)
     """
-    path = sanitize_path(path)
-    return loader_for_path(path)(path, *args, **kwargs)
+    if not isinstance(path, str):
+        raise TypeError(f"path must be str, not {type(path)}")
+    return handler_for_path(path, "load")(path, *args, **kwargs)
 
 
 def save(data: DNDarray, path: str, *args: Any, **kwargs: Any) -> None:
@@ -115,24 +115,19 @@ def save(data: DNDarray, path: str, *args: Any, **kwargs: Any) -> None:
     >>> x = ht.arange(100, split=0)
     >>> ht.save(x, "data.h5", "DATA", mode="a")
     """
-    path = sanitize_path(path)
-    saver_for_path(path)(data, path, *args, **kwargs)
+    if not isinstance(path, str):
+        raise TypeError(f"path must be str, not {type(path)}")
+    handler_for_path(path, "save")(data, path, *args, **kwargs)
 
 
-def _save_method(self: DNDarray, path: str, *args: Any, **kwargs: Any) -> None:
-    # exposed as `DNDarray.save`, with the docstring of `save`
-    save(self, path, *args, **kwargs)
-
-
-_save_method.__doc__ = save.__doc__
-setattr(DNDarray, "save", _save_method)
+DNDarray.save = save  # type: ignore[attr-defined]  # bound at runtime, as on main
 
 
 # --------------------------------------------------------------------------------------
 # Format registration
 # --------------------------------------------------------------------------------------
-# Formats register even when their optional dependency is missing, with `loader`/`saver`
-# left as None, so that `load`/`save` report the missing dependency rather than claiming
-# the extension is unknown. Directory-based loaders (`load_npy_from_path`,
-# `load_csv_from_folder`, `load_multiple_hdf5`) are deliberately not registered: they take
-# a directory, so there is no extension to dispatch on.
+# Formats register even when their optional dependency is missing, so that `load`/`save`
+# report the missing dependency rather than claiming the extension is unknown.
+# Directory-based loaders (`load_npy_from_path`, `load_csv_from_folder`,
+# `load_multiple_hdf5`) are deliberately not registered: they take a directory, so there
+# is no extension to dispatch on.

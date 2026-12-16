@@ -116,7 +116,7 @@ class TestHDF5(IOTestCase):
         expected = np.arange(10)
         with (
             mock.patch.object(hdf5, "hdf5_has_mpi", return_value=False),
-            mock.patch.object(hdf5, "serialized_write", wraps=hdf5.serialized_write) as ring,
+            mock.patch.object(hdf5, "serialized_writes", wraps=hdf5.serialized_writes) as ring,
         ):
             for split, ring_calls in ((None, 0), (0, 1)):
                 with self.subTest(split=split):

@@ -2,6 +2,7 @@
 
 import itertools
 import os
+import time
 import unittest
 
 import numpy as np
@@ -58,31 +59,27 @@ class TestIOUtils(TestCase):
                             f"{data[outer][inner]} != {data[composed]} via {composed}"
                         )
 
-    def test_sanitize_path(self):
-        self.assertEqual(utils.sanitize_path("some/path"), "some/path")
+    def test_sanitize_load_args(self):
+        device, comm = utils.sanitize_load_args("some/path", 0, None, None)
+        self.assertIs(device, ht.get_device())
+        self.assertIs(comm, ht.get_comm())
         with self.assertRaises(TypeError):
-            utils.sanitize_path(1)
+            utils.sanitize_load_args(1, None, None, None)
         with self.assertRaises(TypeError):
-            utils.sanitize_path(None)
-
-    def test_extension_of(self):
-        self.assertEqual(utils.extension_of("data.h5"), ".h5")
-        self.assertEqual(utils.extension_of("a/b/DATA.HDF5"), ".hdf5")
-        self.assertEqual(utils.extension_of("data.nc "), ".nc")
-        self.assertEqual(utils.extension_of("noextension"), "")
-
-    def test_sanitize_extension(self):
-        self.assertEqual(utils.sanitize_extension("d.h5", {".h5", ".hdf5"}, "HDF5"), "d.h5")
-        self.assertEqual(utils.sanitize_extension("path/to/store.zarr", {".zarr"}, "Zarr"), "path/to/store.zarr")
-        self.assertEqual(utils.sanitize_extension("path/to/store.zarr/", {".zarr"}, "Zarr"), "path/to/store.zarr/")
+            utils.sanitize_load_args("some/path", "0", None, None)
         with self.assertRaises(ValueError):
-            utils.sanitize_extension("d.nc", {".h5", ".hdf5"}, "HDF5")
+            utils.sanitize_load_args("some/path", None, 1, None)
 
-    def test_sanitize_write_mode(self):
-        for mode in ("w", "a", "r+"):
-            self.assertEqual(utils.sanitize_write_mode(mode), mode)
+    def test_sanitize_save_args(self):
+        data = ht.arange(3)
+        for mode in (None, "w", "a", "r+"):
+            utils.sanitize_save_args(data, "some/path", mode)
+        with self.assertRaises(TypeError):
+            utils.sanitize_save_args(1, "some/path")
+        with self.assertRaises(TypeError):
+            utils.sanitize_save_args(data, None)
         with self.assertRaises(ValueError):
-            utils.sanitize_write_mode("x")
+            utils.sanitize_save_args(data, "some/path", "x")
 
     def test_split_file_indices(self):
         for n_files in range(1, 12):
@@ -95,77 +92,101 @@ class TestIOUtils(TestCase):
                     # every file is read exactly once, and the load is balanced
                     self.assertEqual(covered, list(range(n_files)))
 
-    def test_serialized_write_orders_processes(self):
+    def test_collective_errors_without_error(self):
         comm = ht.MPI_WORLD
-        path = os.path.join(os.getcwd(), "test_serialized_write.txt")
+        entered = []
+        with utils.collective_errors(comm):
+            entered.append(comm.rank)
+        self.assertEqual(entered, [comm.rank])
 
-        def write_root():
-            with open(path, "w") as handle:
+    def test_collective_errors_raises_on_every_rank(self):
+        """A failure on one rank must raise on all of them, not leave them waiting."""
+        comm = ht.MPI_WORLD
+        failing_rank = comm.size - 1
+        with self.assertRaisesRegex(ValueError, "boom on the last rank"):
+            with utils.collective_errors(comm):
+                if comm.rank == failing_rank:
+                    raise ValueError("boom on the last rank")
+
+    def test_serialized_writes_orders_processes(self):
+        comm = ht.MPI_WORLD
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "order.txt")
+        with utils.serialized_writes(comm) as write:
+            self.assertTrue(write)
+            with open(path, "w" if comm.rank == 0 else "a") as handle:
                 handle.write(f"{comm.rank}\n")
-
-        def write_other():
-            with open(path, "a") as handle:
-                handle.write(f"{comm.rank}\n")
-
-        utils.serialized_write(comm, True, write_root, write_other)
-        comm.Barrier()
         with open(path) as handle:
-            ranks = [int(line) for line in handle if line.strip()]
+            ranks = [int(line) for line in handle]
         self.assertEqual(ranks, list(range(comm.size)))
         comm.Barrier()
+
+    def test_serialized_writes_only_accepts_token_from_predecessor(self):
+        """Stray messages to rank 1, from another rank or with another tag, must not unblock it."""
+        comm = ht.MPI_WORLD
+        if comm.size < 2:
+            self.skipTest("Requires at least 2 processes")
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "order.txt")
+        strays = []
         if comm.rank == 0:
-            os.remove(path)
+            strays.append(comm.isend(0, dest=1, tag=0))
+        if comm.rank == comm.size - 1 and comm.size > 2:
+            strays.append(comm.isend(0, dest=1, tag=utils._TOKEN_TAG))
+        with utils.serialized_writes(comm) as write:
+            if comm.rank == 0:
+                # give rank 1 time to write first if a stray message unblocked it
+                time.sleep(0.2)
+            if write:
+                with open(path, "a") as handle:
+                    handle.write(f"{comm.rank}\n")
+        if comm.rank == 1:
+            comm.recv(source=0, tag=0)
+            if comm.size > 2:
+                comm.recv(source=comm.size - 1, tag=utils._TOKEN_TAG)
+        for request in strays:
+            request.wait()
+        with open(path) as handle:
+            ranks = [int(line) for line in handle]
+        self.assertEqual(ranks, list(range(comm.size)))
         comm.Barrier()
 
-    def test_serialized_write_skips_others_when_not_split(self):
+    def test_serialized_writes_skips_writes_after_failure(self):
+        """Once a rank fails, its successors are told not to write, and every rank raises."""
         comm = ht.MPI_WORLD
-        called = []
-        utils.serialized_write(
-            comm, False, lambda: called.append("root"), lambda: called.append("other")
-        )
-        self.assertEqual(called, ["root"] if comm.rank == 0 else [])
+        allowed = []
+        with self.assertRaisesRegex(ValueError, "boom on root"):
+            with utils.serialized_writes(comm) as write:
+                allowed.append(write)
+                if comm.rank == 0:
+                    raise ValueError("boom on root")
+        self.assertEqual(allowed, [comm.rank == 0])
 
-    def test_serialized_write_propagates_unpicklable_error(self):
+    def test_serialized_writes_propagates_non_root_error(self):
+        """A failure on a rank other than 0 must not deadlock the ring."""
+        comm = ht.MPI_WORLD
+        if comm.size < 2:
+            self.skipTest("Requires at least 2 processes")
+        with self.assertRaisesRegex(ValueError, "boom on a non-root rank"):
+            with utils.serialized_writes(comm):
+                if comm.rank == comm.size - 1:
+                    raise ValueError("boom on a non-root rank")
+
+    def test_serialized_writes_propagates_unpicklable_error(self):
         """The reporting rank keeps its error and peers receive its diagnostic."""
         comm = ht.MPI_WORLD
 
         class LocalError(Exception):
             pass
 
-        def write():
-            if comm.rank == comm.size - 1:
-                raise LocalError("write failed")
-
         if comm.rank == comm.size - 1:
             expected, message = LocalError, "write failed"
         else:
             expected, message = RuntimeError, f"rank {comm.size - 1}: LocalError: write failed"
         with self.assertRaisesRegex(expected, message):
-            utils.serialized_write(comm, True, write, write)
-
-    def test_serialized_write_propagates_root_error(self):
-        comm = ht.MPI_WORLD
-
-        def boom():
-            raise ValueError("boom on root")
-
-        # every process must see the failure, not just the one that raised it
-        with self.assertRaises(ValueError):
-            utils.serialized_write(comm, True, boom, lambda: None)
-
-    def test_serialized_write_propagates_non_root_error(self):
-        """A failure on a rank other than 0 must not deadlock the ring."""
-        comm = ht.MPI_WORLD
-        if comm.size < 2:
-            self.skipTest("Requires at least 2 processes")
-        failing_rank = comm.size - 1
-
-        def write_other():
-            if comm.rank == failing_rank:
-                raise ValueError("boom on a non-root rank")
-
-        with self.assertRaises(ValueError):
-            utils.serialized_write(comm, True, lambda: None, write_other)
+            with utils.serialized_writes(comm):
+                if comm.rank == comm.size - 1:
+                    raise LocalError("write failed")
 
     def test_propagate_failure_with_unprintable_error(self):
         """Peers get the type name when the error can neither be printed nor pickled."""

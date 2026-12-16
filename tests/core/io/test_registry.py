@@ -44,10 +44,11 @@ class TestRegistry(TestCase):
 
     def test_register_normalises_extension_case(self):
         """Extensions are stored lower-case, so lookups and conflicts ignore case."""
-        spec = _registry.register_format("heat_upper", [".TXT"], loader=lambda path: None)
+        loader = lambda path: None
+        spec = _registry.register_format("heat_upper", [".TXT"], loader=loader)
         self.assertEqual(spec.extensions, frozenset({".txt"}))
-        for path in ("data.txt", "DATA.TXT"):
-            self.assertIs(_registry.spec_for_path(path), spec)
+        for path in ("data.txt", "DATA.TXT", "dir/data.txt/"):
+            self.assertIs(_registry.handler_for_path(path, "load"), loader)
         with self.assertRaisesRegex(ValueError, "heat_upper"):
             _registry.register_format("heat_lower", {".txt"}, loader=lambda path: None)
 
@@ -63,12 +64,13 @@ class TestRegistry(TestCase):
         _registry.register_format(
             "heat_broken", {".HEATBROKEN"}, dependency=dependency, loader=lambda path: None
         )
-        self.assertEqual(_registry.spec_for_path("data.heatbroken").name, "heat_broken")
         with patch.object(_config, "is_installed", return_value=True):
             with patch.object(_config.importlib, "import_module", side_effect=ImportError) as load:
                 self.assertFalse(_registry.supports("heat_broken"))
                 self.assertFalse(_registry.supports("heat_broken"))
                 load.assert_called_once_with(dependency)
+                with self.assertRaisesRegex(RuntimeError, dependency):
+                    _registry.handler_for_path("data.heatbroken", "load")
 
     def test_supports(self):
         for name in ("csv", "hdf5", "netcdf", "zarr"):
@@ -85,24 +87,25 @@ class TestRegistry(TestCase):
         for name, usable in formats.items():
             self.assertEqual(usable, ht.io.supports(name), name)
 
-    def test_format_usability_and_dependency_presence(self):
-        """The deprecated helpers detect presence; format queries require an import."""
-        pairs = [
+    def test_format_usability_requires_import(self):
+        """Formats, dependencies and the deprecated helpers all require a working import."""
+        cases = [
             ("hdf5", "h5py", ht.io.supports_hdf5),
             ("netcdf", "netCDF4", ht.io.supports_netcdf),
             ("zarr", "zarr", ht.io.supports_zarr),
+            ("pandas", "pandas", ht.io.supports_pandas),
         ]
+        broken = patch.object(_config, "_import_optional", return_value=(None, "ImportError"))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
-            for name, dependency, deprecated in pairs:
+            for name, dependency, deprecated in cases:
                 with self.subTest(name=name):
-                    self.assertEqual(deprecated(), _config.is_installed(dependency))
-                    self.assertEqual(
-                        ht.io.supports(name), _config.optional_import(dependency) is not None
-                    )
-                    with patch.object(_registry, "optional_import", return_value=None):
+                    importable = _config.optional_import(dependency) is not None
+                    self.assertEqual(ht.io.supports(name), importable)
+                    self.assertEqual(deprecated(), importable)
+                    with broken:
                         self.assertFalse(ht.io.supports(name))
-            self.assertEqual(ht.io.supports("pandas"), ht.io.supports_pandas())
+                        self.assertFalse(deprecated())
 
     def test_deprecated_helpers_warn(self):
         for deprecated in (
@@ -116,32 +119,55 @@ class TestRegistry(TestCase):
                     deprecated()
 
     def test_unknown_extension_raises_value_error(self):
-        with self.assertRaises(ValueError):
-            _registry.loader_for_path("data.unknownext")
-        with self.assertRaises(ValueError):
-            _registry.saver_for_path("data.unknownext")
+        for direction in ("load", "save"):
+            with self.assertRaises(ValueError):
+                _registry.handler_for_path("data.unknownext", direction)
         with self.assertRaises(ValueError):
             ht.load("data.unknownext")
 
     def test_missing_dependency_raises_runtime_error(self):
-        """A known extension whose library is absent must report the dependency."""
+        """Dispatch honours the declared dependency, even though the handlers exist."""
         _registry.register_format(
-            "heat_fake_format", {".heatfake"}, dependency="heat_no_such_module_xyz"
+            "heat_fake_format",
+            {".heatfake"},
+            dependency="heat_no_such_module_xyz",
+            loader=lambda path: None,
+            saver=lambda data, path: None,
         )
-        for resolve in (_registry.loader_for_path, _registry.saver_for_path):
-            with self.assertRaises(RuntimeError) as caught:
-                resolve("data.heatfake")
-            self.assertIn("heat_no_such_module_xyz", str(caught.exception))
+        # the saver is not bound as a method while its dependency is missing
+        self.assertFalse(hasattr(ht.DNDarray, "save_heat_fake_format"))
+        for direction in ("load", "save"):
+            with self.assertRaisesRegex(RuntimeError, "heat_no_such_module_xyz"):
+                _registry.handler_for_path("data.heatfake", direction)
+        with self.assertRaisesRegex(RuntimeError, "heat_no_such_module_xyz"):
+            ht.save(ht.arange(3), "data.heatfake")
 
     def test_unsupported_direction_raises_value_error(self):
         """A format that is readable but not writable must say so."""
         _registry.register_format(
             "heat_readonly_format", {".heatreadonly"}, loader=lambda path: None
         )
-        self.assertIsNotNone(_registry.loader_for_path("data.heatreadonly"))
-        with self.assertRaises(ValueError) as caught:
-            _registry.saver_for_path("data.heatreadonly")
-        self.assertIn("does not support saving", str(caught.exception))
+        self.assertIsNotNone(_registry.handler_for_path("data.heatreadonly", "load"))
+        with self.assertRaisesRegex(ValueError, "does not support saving"):
+            _registry.handler_for_path("data.heatreadonly", "save")
+
+    def test_reregistering_rebinds_save_method(self):
+        """`DNDarray.save_<format>` follows the saver of the latest registration."""
+        self.addCleanup(setattr, ht.DNDarray, "save_csv", ht.DNDarray.save_csv)
+        calls = []
+
+        def save_csv(data, path, sep=","):
+            calls.append((data, path, sep))
+
+        spec = _registry.registered_formats()["csv"]
+        _registry.register_format("csv", spec.extensions, loader=spec.loader, saver=save_csv)
+        data = ht.arange(3, split=0)
+        data.save_csv("data.csv", sep=";")
+        ht.save(data, "data.csv")
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[0][0], data)
+        self.assertEqual(calls[0][1:], ("data.csv", ";"))
+        self.assertEqual(calls[1][1:], ("data.csv", ","))
 
 
 if __name__ == "__main__":

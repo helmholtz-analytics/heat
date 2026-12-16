@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
+import functools
 import os
-from typing import Any, Callable, Iterable, List, Optional, Tuple, Type, Union
+import warnings
+from typing import Callable, Iterator, List, Optional, Tuple, Type, Union
 
 import numpy as np
 import torch
@@ -20,6 +23,10 @@ __all__: List[str] = []
 
 #: File access modes accepted by the writing functions.
 VALID_WRITE_MODES = frozenset(["w", "a", "r+"])
+
+# Distinct from the default tag 0, so that no unrelated message can pass for the token of
+# :func:`serialized_writes`.
+_TOKEN_TAG = 2536
 
 
 def size_from_slice(size: int, s: slice) -> Tuple[int, int]:
@@ -83,157 +90,154 @@ def compose_slices(outer: slice, inner: slice, length: int) -> slice:
     return slice(composed_start, composed_stop, composed_step)
 
 
-def sanitize_path(path: Any, argname: str = "path") -> str:
+def sanitize_load_args(
+    path: str,
+    split: Optional[int],
+    device: Optional[Union[str, Device]],
+    comm: Optional[Communication],
+) -> Tuple[Device, Communication]:
     """
-    Returns ``path`` unchanged, raising if it is not a string.
+    Validates the arguments every loader shares, and returns the sanitized device and comm.
 
     Parameters
     ----------
-    path : Any
-        The path to validate.
-    argname : str, optional
-        Name of the argument to use in the error message.
+    path : str
+        Path to read from.
+    split : int or None
+        Axis along which the data is to be distributed.
+    device : str or Device, optional
+        The device to place the data on, defaults to the globally set default.
+    comm : Communication, optional
+        The communication to distribute the data with, defaults to the global default.
 
     Returns
     -------
-    str
-        The validated path.
+    Device
+        The sanitized device.
+    Communication
+        The sanitized communication.
 
     Raises
     ------
     TypeError
-        If ``path`` is not a string.
+        If ``path`` is not a string, or ``split`` is neither None nor an integer.
     """
     if not isinstance(path, str):
-        raise TypeError(f"{argname} must be str, not {type(path)}")
-    return path
+        raise TypeError(f"path must be str, not {type(path)}")
+    if split is not None and not isinstance(split, int):
+        raise TypeError(f"split must be None or int, not {type(split)}")
+    return devices.sanitize_device(device), sanitize_comm(comm)
 
 
-def extension_of(path: str) -> str:
+def sanitize_save_args(data: DNDarray, path: str, mode: Optional[str] = None) -> None:
     """
-    Returns the normalized file extension of ``path``, e.g. ``".h5"``.
+    Validates the arguments every saver shares.
 
     Parameters
     ----------
+    data : DNDarray
+        The data to be saved.
     path : str
-        The path to inspect.
-
-    Returns
-    -------
-    str
-        The lower-case extension including the leading dot, or ``""`` if there is none.
-    """
-    clean_path = os.path.normpath(path)
-    return os.path.splitext(clean_path)[-1].strip().lower()
-
-
-def sanitize_extension(path: str, extensions: Iterable[str], format_name: str) -> str:
-    """
-    Returns ``path`` unchanged, raising if its extension is not one of ``extensions``.
-
-    Parameters
-    ----------
-    path : str
-        The path to validate.
-    extensions : Iterable[str]
-        The accepted extensions, including the leading dot.
-    format_name : str
-        Human-readable name of the file format, used in the error message.
-
-    Returns
-    -------
-    str
-        The validated path.
+        Path to write to.
+    mode : str, optional
+        File access mode, one of ``'w'``, ``'a'``, ``'r+'``. Not checked if None.
 
     Raises
     ------
-    ValueError
-        If the extension of ``path`` is not accepted.
-    """
-    if extension_of(path) not in frozenset(extensions):
-        raise ValueError(f"File has no {format_name} extension, expected one of {set(extensions)}")
-    return path
-
-
-def sanitize_write_mode(mode: str) -> str:
-    """
-    Returns ``mode`` unchanged, raising if it is not a supported write mode.
-
-    Parameters
-    ----------
-    mode : str
-        File access mode, one of ``'w'``, ``'a'``, ``'r+'``.
-
-    Returns
-    -------
-    str
-        The validated mode.
-
-    Raises
-    ------
+    TypeError
+        If ``data`` is not a DNDarray, or ``path`` is not a string.
     ValueError
         If the access mode is not understood.
     """
-    if mode not in VALID_WRITE_MODES:
+    if not isinstance(data, DNDarray):
+        raise TypeError(f"data must be heat tensor, not {type(data)}")
+    if not isinstance(path, str):
+        raise TypeError(f"path must be str, not {type(path)}")
+    if mode is not None and mode not in VALID_WRITE_MODES:
         raise ValueError(f"mode was {mode}, not in possible modes {VALID_WRITE_MODES}")
-    return mode
 
 
-def serialized_write(
-    comm: MPICommunication,
-    is_split: bool,
-    write_root: Callable[[], None],
-    write_other: Callable[[], None],
-) -> None:
+@functools.lru_cache(maxsize=None)
+def warn_serial_io(library: str) -> None:
     """
-    Writes a file one process at a time, for backends without parallel I/O support.
+    Warns once per ``library``, on rank 0, that writes fall back to serial I/O.
 
-    Rank 0 creates the file and writes its own chunk, then passes a token around the ring
-    so that every other process appends its chunk in turn. If any process raises, the
-    failure is propagated to all of them rather than leaving the ring deadlocked.
+    Parameters
+    ----------
+    library : str
+        Name of the library that lacks parallel I/O support, e.g. ``"h5py"``.
+    """
+    if MPI_WORLD.rank == 0:
+        warnings.warn(
+            f"{library} does not support parallel I/O, falling back to slower serial I/O",
+            ImportWarning,
+        )
+
+
+@contextlib.contextmanager
+def collective_errors(comm: MPICommunication) -> Iterator[None]:
+    """
+    Makes an exception raised in the body on any process raise on every process.
+
+    Every process of ``comm`` must enter the block, and leaves it either normally on all
+    of them or with an exception on all of them, see :func:`propagate_failure`.
 
     Parameters
     ----------
     comm : MPICommunication
-        The communicator whose processes participate in the write.
-    is_split : bool
-        Whether the data is distributed. If it is not, only rank 0 writes anything.
-    write_root : Callable[[], None]
-        Creates the file and writes rank 0's chunk. Only called on rank 0.
-    write_other : Callable[[], None]
-        Opens the existing file and writes this process' chunk. Called on all other ranks.
+        The communicator whose processes participate.
 
     Raises
     ------
     Exception
-        Whatever ``write_root`` or ``write_other`` raised, on every process.
+        Whatever the body raised, on every process.
     """
-    failed = 0
-    excep = None
-
-    if comm.rank == 0:
-        try:
-            write_root()
-        except Exception as error:  # noqa: BLE001
-            failed, excep = 1, error
-        finally:
-            # ping the next rank if it exists, then wait for the token to come back around
-            if comm.size > 1:
-                comm.isend(failed, dest=1)
-                comm.recv()
+    try:
+        yield
+    except Exception as error:  # noqa: BLE001
+        propagate_failure(comm, comm.rank + 1, error)
     else:
-        # wait for the previous rank to finish writing its chunk, then write our own
-        failed = comm.recv()
-        try:
-            if not failed and is_split:
-                write_other()
-        except Exception as error:  # noqa: BLE001
-            failed, excep = comm.rank + 1, error
-        finally:
-            # ping the next rank, wrapping around to 0 to complete barrier behavior
-            comm.isend(failed, dest=(comm.rank + 1) % comm.size)
+        propagate_failure(comm, 0)
 
-    propagate_failure(comm, failed, excep)
+
+@contextlib.contextmanager
+def serialized_writes(comm: MPICommunication) -> Iterator[bool]:
+    """
+    Runs the body one process at a time, in rank order, for backends without parallel I/O.
+
+    A token is passed around the ring of processes: every process but rank 0 waits for it
+    from its predecessor before running the body, and hands it on afterwards. Rank 0 runs
+    first, so it is the one that has to create the file, the others should open it with
+    mode ``"r+"``. The block yields whether this process should write, which is False once
+    a predecessor has failed. A failure on any process raises on every process.
+
+    Parameters
+    ----------
+    comm : MPICommunication
+        The communicator whose processes participate.
+
+    Yields
+    ------
+    bool
+        Whether no predecessor has failed, i.e. this process should write.
+
+    Raises
+    ------
+    Exception
+        Whatever the body raised, on every process.
+    """
+    rank, size = comm.rank, comm.size
+    token = comm.recv(source=rank - 1, tag=_TOKEN_TAG) if rank > 0 else 0
+    failed, error = 0, None
+    try:
+        yield token == 0
+    except Exception as exc:  # noqa: BLE001
+        failed, error = rank + 1, exc
+    if size > 1:
+        comm.send(token or failed, dest=(rank + 1) % size, tag=_TOKEN_TAG)
+        if rank == 0:
+            comm.recv(source=size - 1, tag=_TOKEN_TAG)
+    propagate_failure(comm, failed, error)
 
 
 def propagate_failure(
@@ -366,11 +370,7 @@ def load_from_folder(
     RuntimeError
         If there are more processes than files.
     """
-    path = sanitize_path(path)
-    if split is not None and not isinstance(split, int):
-        raise TypeError(f"split must be None or int, not {type(split)}")
-
-    array_comm = sanitize_comm(comm)
+    device, array_comm = sanitize_load_args(path, split, device, comm)
 
     if split is None and array_comm.is_distributed():
         raise ValueError("split=None is only supported on a single process")
@@ -399,7 +399,7 @@ def load_from_folder(
     return factories.array(
         larray,
         dtype=dtype,
-        device=devices.sanitize_device(device),
+        device=device,
         is_split=split,
         comm=array_comm,
     )
