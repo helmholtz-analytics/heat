@@ -171,6 +171,21 @@ class TestHDF5(IOTestCase):
             if comm.rank == comm.size - 1:
                 fail.stop()
 
+    def test_save_hdf5_unbalanced(self):
+        """Every process writes its own shard, whatever the distribution."""
+        folder, tmpdir = self.get_tmpdir()
+        for split in (0, 1):
+            with self.subTest(split=split):
+                values, data = self.unbalanced_array(split)
+                path = os.path.join(folder, f"unbalanced_{split}.h5")
+                ht.save_hdf5(data, path, self.HDF5_DATASET)
+                loaded = ht.load_hdf5(path, self.HDF5_DATASET, split=split)
+                _, lshape, _ = ht.MPI_WORLD.chunk(values.shape, split)
+                self.assertEqual(loaded.split, split)
+                self.assertEqual(loaded.lshape, lshape)
+                np.testing.assert_array_equal(loaded.numpy(), values)
+        ht.MPI_WORLD.Barrier()
+
     def test_hdf5_path_without_extension(self):
         """The direct HDF5 API does not require an HDF5 file extension."""
         folder, tmpdir = self.get_tmpdir()

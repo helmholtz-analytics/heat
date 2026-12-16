@@ -240,6 +240,32 @@ def serialized_writes(comm: MPICommunication) -> Iterator[bool]:
     propagate_failure(comm, failed, error)
 
 
+def write_slices(data: DNDarray) -> Tuple[slice, ...]:
+    """
+    Returns the global region of ``data`` that this process writes to a file.
+
+    For split data that is the local shard, which need not be balanced. Every process holds
+    all of replicated data, so each writes its chunk along axis 0.
+
+    Parameters
+    ----------
+    data : DNDarray
+        The data to be written. Must have at least one dimension.
+
+    Returns
+    -------
+    Tuple[slice, ...]
+        One slice per axis of ``data``.
+    """
+    if data.split is None:
+        return tuple(data.comm.chunk(data.gshape, 0)[2])
+    counts, displs = data.counts_displs()
+    rank = data.comm.rank
+    slices = [slice(None)] * data.ndim
+    slices[data.split] = slice(displs[rank], displs[rank] + counts[rank])
+    return tuple(slices)
+
+
 def propagate_failure(
     comm: MPICommunication, failed: int, error: Optional[BaseException] = None
 ) -> None:

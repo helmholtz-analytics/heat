@@ -54,6 +54,25 @@ class IOTestCase(TestCase):
         cls.HDF5_MULTIPLE_FILE_ENDING = ".h5"
         cls.HDF5_MULTIPLE_DATASET = "data"
 
+    def unbalanced_array(self, split):
+        """
+        Returns values and a DNDarray holding them, unbalanced along ``split``.
+
+        The processes hold 3, 1, 0, 1, 0, ... slices along ``split``, so from three
+        processes on some shards are empty.
+        """
+        comm = ht.MPI_WORLD
+        counts = [3 if rank == 0 else rank % 2 for rank in range(comm.size)]
+        displs = np.cumsum([0] + counts)
+        shape = [4, 4]
+        shape[split] = sum(counts)
+        values = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+        local = np.take(values, range(displs[comm.rank], displs[comm.rank + 1]), axis=split)
+        data = ht.array(torch.from_numpy(local), is_split=split)
+        if comm.size > 1:
+            self.assertFalse(data.is_balanced(force_check=True))
+        return values, data
+
     def tearDown(self):
         # synchronize all processes
         ht.MPI_WORLD.Barrier()

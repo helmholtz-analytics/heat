@@ -23,6 +23,7 @@ from .utils import (
     sanitize_save_args,
     serialized_writes,
     warn_serial_io,
+    write_slices,
 )
 
 __all__ = ["supports_netcdf"]
@@ -228,10 +229,10 @@ def save_netcdf(
     if (mode == "w" or names_were_list) and len(dimension_names) != data.ndim:
         raise ValueError(f"{len(dimension_names)} names given for {data.ndim} dimensions")
 
-    # chunk the data, if no split is set maximize parallel I/O and chunk first axis
+    # this process writes its shard of split data, or its axis-0 chunk of unsplit data
     is_split = data.split is not None
     axis = 0 if data.split is None else data.split
-    _, _, slices = data.comm.chunk(data.gshape, axis)
+    slices = write_slices(data)
 
     # attempt to perform parallel I/O if possible
     if netcdf_has_parallel():

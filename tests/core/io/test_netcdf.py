@@ -239,11 +239,28 @@ class TestNetCDF(IOTestCase):
         if comm.rank == comm.size - 1:
             fail.start()
         try:
-            with self.assertRaisesRegex(OSError, "cannot open on last rank"):
-                ht.load_netcdf(self.NETCDF_PATH, self.NETCDF_VARIABLE, split=0)
+            # a parallel open is collective, the other processes would wait in it
+            with patch.object(netcdf, "netcdf_has_parallel", return_value=False):
+                with self.assertRaisesRegex(OSError, "cannot open on last rank"):
+                    ht.load_netcdf(self.NETCDF_PATH, self.NETCDF_VARIABLE, split=0)
         finally:
             if comm.rank == comm.size - 1:
                 fail.stop()
+
+    def test_save_netcdf_unbalanced(self):
+        """Every process writes its own shard, whatever the distribution."""
+        folder, tmpdir = self.get_tmpdir()
+        for split in (0, 1):
+            with self.subTest(split=split):
+                values, data = self.unbalanced_array(split)
+                path = os.path.join(folder, f"unbalanced_{split}.nc")
+                ht.save_netcdf(data, path, self.NETCDF_VARIABLE)
+                loaded = ht.load_netcdf(path, self.NETCDF_VARIABLE, split=split)
+                _, lshape, _ = ht.MPI_WORLD.chunk(values.shape, split)
+                self.assertEqual(loaded.split, split)
+                self.assertEqual(loaded.lshape, lshape)
+                np.testing.assert_array_equal(loaded.numpy(), values)
+        ht.MPI_WORLD.Barrier()
 
     def test_merge_slices_selects_local_chunk_of_unsplit_data(self):
         """Unsplit data written in parallel is chunked along axis 0, matching its key."""

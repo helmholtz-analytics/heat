@@ -26,6 +26,7 @@ from .utils import (
     sanitize_save_args,
     serialized_writes,
     warn_serial_io,
+    write_slices,
 )
 
 __all__ = ["supports_hdf5"]
@@ -277,9 +278,9 @@ def save_hdf5(
     if not isinstance(dataset, str):
         raise TypeError(f"dataset must be str, not {type(dataset)}")
 
-    # chunk the data, if no split is set maximize parallel I/O and chunk first axis
+    # this process writes its shard of split data, or its axis-0 chunk of unsplit data
     is_split = data.split is not None
-    _, _, slices = data.comm.chunk(data.gshape, data.split if is_split else 0)
+    slices = write_slices(data)
 
     if dtype is None:
         dtype = data.dtype
@@ -394,20 +395,18 @@ def load_multiple_hdf5(
         raise TypeError(f"dataset must be a string not, {type(dataset)}")
     if not callable(sorting_func) and sorting_func is not None:
         raise TypeError(f"sorting_func must be None or Callable, not {type(sorting_func)}")
-    if not Path(folder).is_dir():
-        raise ValueError("Path must be a Folder")
     device = devices.sanitize_device(device)
     comm = sanitize_comm(comm)
-
-    files = [file for file in Path(folder).iterdir() if file.suffix.lower() in EXTENSIONS]
-    files = sorted(files) if sorting_func is None else sorting_func(files)
-
-    if len(files) == 0:
-        raise ValueError("No files inside the directory.")
 
     shapes: list[tuple[int, ...]] = []
     dtypes: list[np.dtype] = []
     with collective_errors(comm):
+        if not Path(folder).is_dir():
+            raise ValueError("Path must be a Folder")
+        files = [file for file in Path(folder).iterdir() if file.suffix.lower() in EXTENSIONS]
+        files = sorted(files) if sorting_func is None else sorting_func(files)
+        if len(files) == 0:
+            raise ValueError("No files inside the directory.")
         for file in files:
             with h5py.File(file, "r") as handle:
                 shapes.append(handle[dataset].shape)
