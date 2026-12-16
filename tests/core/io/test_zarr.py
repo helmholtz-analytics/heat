@@ -129,12 +129,10 @@ class TestZarrFormat(IOTestCase):
         if ht.MPI_WORLD.rank == 0:
             root = zarr.open_group(self.ZARR_NESTED_PATH, mode="w")
             main_0 = root.create_group(nested_group_name)
-            main_0.create_dataset(
-                array_name,
-                shape=original_data.shape,
-                dtype=original_data.dtype,
-                data=original_data,
+            array = main_0.create_array(
+                array_name, shape=original_data.shape, dtype=original_data.dtype
             )
+            array[:] = original_data
 
         ht.MPI_WORLD.Barrier()
 
@@ -181,21 +179,17 @@ class TestZarrFormat(IOTestCase):
                 for i in range(num_chunks):
                     chunk_data_split0 = global_data[i * chunk_shape_split0[0] : (i + 1) * chunk_shape_split0[0], :, :]
                     chunk_group_split0 = root_zarr.create_group(f"CHUNK_{i}_SPLIT0")
-                    chunk_group_split0.create_dataset(
-                        "DATA",
-                        shape=chunk_data_split0.shape,
-                        dtype=chunk_data_split0.dtype,
-                        data=chunk_data_split0
+                    array = chunk_group_split0.create_array(
+                        "DATA", shape=chunk_data_split0.shape, dtype=chunk_data_split0.dtype
                     )
+                    array[:] = chunk_data_split0
 
                     chunk_data_split1 = global_data[:, i * chunk_shape_split1[1] : (i + 1) * chunk_shape_split1[1], :]
                     chunk_group_split1 = root_zarr.create_group(f"CHUNK_{i}_SPLIT1")
-                    chunk_group_split1.create_dataset(
-                        "DATA",
-                        shape=chunk_data_split1.shape,
-                        dtype=chunk_data_split1.dtype,
-                        data=chunk_data_split1
+                    array = chunk_group_split1.create_array(
+                        "DATA", shape=chunk_data_split1.shape, dtype=chunk_data_split1.dtype
                     )
+                    array[:] = chunk_data_split1
             ht.MPI_WORLD.Barrier()
 
             # test wildcard loading for split=0

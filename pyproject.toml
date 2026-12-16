@@ -78,7 +78,7 @@ dependencies = [
 ## IO Modules
 hdf5 = ["h5py>=3.11"]
 netcdf = ["netCDF4>=1.7"]
-zarr = ["zarr<3.2"]
+zarr = ["zarr>=3.0"]
 pandas = ["pandas>=2.3.0"]
 
 ## Examples and tutorial
@@ -108,17 +108,17 @@ dev = [
     # Additional dependencies required to run the entire test suite
     "h5py>=3.11",
     "netCDF4>=1.7",
-    "zarr>=3.0,<3.2",
+    "zarr>=3.0",
     "pandas",
     "scikit-learn>=1.6.0,<1.9.0",
 ]
 
 docs = [
-    # the io format functions are only defined when their dependency is installed, so
-    # the docs build needs them for sphinx-autoapi to document them at all
+    # the io format functions are always defined, but exported through __all__ only when
+    # their dependency is installed, so sphinx-autoapi documents them only if it is present
     "h5py>=3.11",
     "netCDF4>=1.7",
-    "zarr<3.2",
+    "zarr>=3.0",
     "pandas",
 
     "sphinx",
