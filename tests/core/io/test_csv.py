@@ -230,7 +230,9 @@ class TestCSV(IOTestCase):
         cases = {
             "negative": rng.uniform(-5, 5, (7 * comm.size + 3, 3)).astype(np.float32),
             "integer": rng.integers(-1000, 1000, (5 * comm.size + 1, 4)),
-            "narrow": rng.uniform(-0.05, 0.05, (6 * comm.size + 1, 2)),
+            "narrow": rng.uniform(-0.05, 0.05, (6 * comm.size + 1, 2)).astype(
+                np.float32 if self.is_mps else np.float64
+            ),
         }
         for name, values in cases.items():
             for split in (None, 0, 1):
@@ -256,7 +258,7 @@ class TestCSV(IOTestCase):
         shape = (5 * comm.size + 2, 3)
         cases = [
             (name, dtype, values, decimals)
-            for dtype in (np.float32, np.float64)
+            for dtype in ((np.float32,) if self.is_mps else (np.float32, np.float64))
             for name, values, decimals in (
                 ("positive", rng.uniform(0, 0.1, shape), -1),
                 ("negative", rng.uniform(-0.1, 0, shape), -1),
@@ -277,12 +279,29 @@ class TestCSV(IOTestCase):
                     np.testing.assert_allclose(
                         np.loadtxt(path, delimiter=",", ndmin=2), values, rtol=0, atol=10**-places
                     )
-                    loaded = ht.load_csv(path, split=split, dtype=ht.float64)
+                    loaded = ht.load_csv(path, split=split, dtype=ht.float32 if self.is_mps else ht.float64)
                     _, lshape, _ = comm.chunk(shape, split)
                     self.assertEqual(loaded.split, split)
                     self.assertEqual(loaded.lshape, lshape)
                     np.testing.assert_allclose(loaded.numpy(), values, rtol=0, atol=10**-places)
         comm.Barrier()
+
+    def test_save_csv_negative_zero_and_nonfinite(self):
+        """Reserve space for signed zero and nonfinite fields at zero precision."""
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "special.csv")
+        values = np.array([[-0.0, 0.0], [np.nan, -np.inf]], dtype=np.float32)
+        for expected in (values[:1].repeat(2, axis=0), values):
+            for split in (None, 0, 1):
+                ht.save_csv(ht.array(expected, split=split), path, decimals=0)
+                with open(path) as handle:
+                    widths = [len(line) for line in handle]
+                self.assertEqual(len(widths), 2)
+                self.assertEqual(widths[0], widths[1])
+                loaded = np.loadtxt(path, delimiter=",")
+                np.testing.assert_array_equal(loaded, expected)
+                self.assertTrue(np.signbit(loaded[0, 0]))
+                ht.MPI_WORLD.Barrier()
 
     def test_load_csv_parse_error_raises_on_every_rank(self):
         """A value that cannot be parsed on one process raises on all of them, for any split."""

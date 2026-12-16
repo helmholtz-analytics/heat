@@ -231,8 +231,8 @@ def save_netcdf(
 
     # this process writes its shard of split data, or its axis-0 chunk of unsplit data
     is_split = data.split is not None
-    axis = 0 if data.split is None else data.split
-    slices = write_slices(data)
+    axis = (0 if data.split is None else data.split) if data.ndim else None
+    slices = write_slices(data) if axis is not None else ()
 
     # attempt to perform parallel I/O if possible
     if netcdf_has_parallel():
@@ -241,13 +241,18 @@ def save_netcdf(
                 var = _get_or_create_variable(
                     handle, data, variable, dimension_names, is_unlimited, **kwargs
                 )
-                merged_slices = _merge_slices(var, file_slices, data, slices, axis)
-                local = (data.larray if is_split else data.larray[slices]).cpu().numpy()
-                try:
-                    var[merged_slices] = local
-                except RuntimeError:
-                    var.set_collective(True)
-                    var[merged_slices] = local
+                with collective_errors(data.comm):
+                    key = (
+                        _merge_slices(var, file_slices, data, slices, axis)
+                        if axis is not None
+                        else file_slices
+                    )
+                    local = (data.larray if is_split else data.larray[slices]).cpu().numpy()
+                    # Extending an unlimited dimension requires collective I/O. Set
+                    # the mode on all ranks before writing; there is no local retry.
+                    if any(dim.isunlimited() for dim in var.get_dims()):
+                        var.set_collective(True)
+                var[key] = local
 
     # otherwise the writes have to be serialized: rank 0 creates the file and writes its own
     # chunk, then hands a token around the ring; unsplit data is written by rank 0 alone
@@ -263,7 +268,7 @@ def save_netcdf(
                     var.set_collective(False)  # not possible with non-parallel netcdf
                     key = (
                         _merge_slices(var, file_slices, data, slices, axis)
-                        if is_split
+                        if axis is not None and is_split
                         else file_slices
                     )
                     var[key] = data.larray.cpu().numpy()
@@ -443,12 +448,15 @@ def _merge_slices(
         if isinstance(split_slice, slice):
             start, stop, step = split_slice.start, split_slice.stop, split_slice.step
             sliced = range(start, stop, step)[data_slices[axis]]
-            new_slices[out_split] = slice(
-                None if sliced.start < 0 else sliced.start,
-                None if sliced.stop < 0 else sliced.stop,
-                sliced.step,
+            new_slices[out_split] = (
+                slice(0, 0)
+                if not sliced
+                else slice(
+                    None if sliced.start < 0 else sliced.start,
+                    None if sliced.stop < 0 else sliced.stop,
+                    sliced.step,
+                )
             )
-            # new_slices[out_split] = sliced
         elif isinstance(split_slice, np.ndarray):
             new_slices[out_split] = split_slice[data_slices[axis]]
         else:

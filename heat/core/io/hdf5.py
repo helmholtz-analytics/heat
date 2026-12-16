@@ -88,7 +88,8 @@ def load_hdf5(
     device : str or Device, optional
         The device id on which to place the data, defaults to globally set default device.
     comm : Communication, optional
-        The communication to use for the data distribution, defaults to global default.
+        The communicator used for distribution and error propagation. Every rank in it
+        must call the loader. Defaults to the global communicator.
 
     Returns
     -------
@@ -128,6 +129,10 @@ def load_hdf5(
     >>> b.lshape
     [0/1] (3,)
     [1/1] (2,)
+
+    For a rank-local read, use a single-rank communicator:
+
+    >>> local = ht.load_hdf5("data.h5", dataset="DATA", comm=ht.MPI_SELF)
 
     Using the slicing argument:
 
@@ -351,7 +356,8 @@ def load_multiple_hdf5(
     device : str or Device, optional
         The device id on which to place the data, defaults to globally set default device.
     comm : Communication, optional
-        The communication to use for the data distribution, defaults to global default.
+        The communicator used for distribution and error propagation. Every rank in it
+        must call the loader. Defaults to the global communicator.
 
     Returns
     -------
@@ -387,6 +393,10 @@ def load_multiple_hdf5(
     >>> a.split
     [0/1] 0
     [1/1] 0
+
+    For a rank-local read, use a single-rank communicator:
+
+    >>> local = ht.load_multiple_hdf5("h5_dir", dataset="DATA", comm=ht.MPI_SELF)
     """
     h5py = require_dependency("h5py")
     if not isinstance(folder, (str, Path)):
@@ -431,11 +441,11 @@ def load_multiple_hdf5(
 
     # global row range [offsets[i], offsets[i + 1]) of every file, intersected with the
     # local row range; a process without rows reads nothing
-    offsets = np.concatenate(([0], np.cumsum(shapes_arr[:, 0])))
-    data: DNDarray = factories.empty(gshape, dtype=dtype, split=0, device=device, comm=comm)
-    _, _, local_slices = comm.chunk(gshape, split=0)
-    start, stop = local_slices[0].start, local_slices[0].stop
     with collective_errors(comm):
+        offsets = np.concatenate(([0], np.cumsum(shapes_arr[:, 0])))
+        data: DNDarray = factories.empty(gshape, dtype=dtype, split=0, device=device, comm=comm)
+        _, _, local_slices = comm.chunk(gshape, split=0)
+        start, stop = local_slices[0].start, local_slices[0].stop
         for file, file_start, file_stop in zip(files, offsets[:-1], offsets[1:]):
             begin, end = max(start, file_start), min(stop, file_stop)
             if begin < end:

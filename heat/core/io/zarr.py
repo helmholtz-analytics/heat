@@ -100,7 +100,7 @@ def load_zarr(
         The communication to use for the data distribution, defaults to global default.
     slices : slice or Iterable[slice or None], optional
         Load only the specified slices of the array, one per leading axis, instead of
-        everything. ``None`` selects a whole axis.
+        everything. ``None`` selects a whole axis. Slice steps must be positive.
     dtype : datatype, optional
         Data type of the resulting array. Defaults to the data type of the stored arrays.
     **kwargs : Any
@@ -347,7 +347,7 @@ def save_zarr(dndarray: DNDarray, path: str, overwrite: bool = False, **kwargs: 
             slices[axis] = slice(offsets[rank], offsets[rank] + counts[rank])
             zarr_array[tuple(slices)] = dndarray.larray.cpu().numpy()
         elif axis is None and rank == 0:
-            zarr_array[:] = dndarray.larray.cpu().numpy()
+            zarr_array[...] = dndarray.larray.cpu().numpy()
 
 
 register_format(

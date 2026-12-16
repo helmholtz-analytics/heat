@@ -379,28 +379,31 @@ def save_csv(
         line if line.endswith("\n") else line + "\n" for line in header_lines or ()
     ).encode(encoding)
 
-    if os.path.exists(path) and truncate:
-        # avoid truncating and writing at the same time
-        with collective_errors(data.comm):
-            if data.comm.rank == 0:
-                os.truncate(path, 0)
-
-    # formatting and element width
-    data_min = smin(data).item()  # at least min is used twice, so cache it here
-    data_max = smax(data).item()
-    sign = 1 if data_min < 0 else 0
     integer = types.issubdtype(data.dtype, types.integer)
     if integer:
         decimals = 0
-    elif decimals == -1:
-        decimals = 7 if data.dtype is types.float32 else 15
-    # "%.0f" prints no decimal separator
-    dec_sep = 1 if decimals else 0
-    # digits in front of the decimal point of the widest value as printed: at least the 0 of
-    # a value below 1, and one more if rounding to `decimals` carries into a new digit
-    pre_point_digits = len(str(int(round(max(abs(data_max), abs(data_min)), decimals))))
-    # sign + pre separator digits + decimal separator + decimals (post separator)
-    item_size = sign + pre_point_digits + dec_sep + decimals
+        if data.size:
+            data_min, data_max = smin(data).item(), smax(data).item()
+            item_size = int(data_min < 0) + len(str(max(abs(data_min), abs(data_max))))
+        else:
+            item_size = 1
+    else:
+        if decimals == -1:
+            decimals = 7 if data.dtype is types.float32 else 15
+        local_max = 0.0
+        has_nonfinite = False
+        with collective_errors(data.comm):
+            for batch in data.larray.split(_BATCH_ROWS):
+                if batch.numel():
+                    finite = torch.isfinite(batch)
+                    has_nonfinite |= not bool(finite.all())
+                    magnitude = torch.where(finite, batch.abs(), 0).max().item()
+                    local_max = max(local_max, magnitude)
+            # Reserve a sign even when the smallest value is negative zero.
+            item_size = 1 + len(f"{local_max:.{decimals}f}")
+            if has_nonfinite:
+                item_size = max(item_size, len("-inf"), len("nan"))
+        item_size = data.comm.allreduce(item_size, op=MPI.MAX)
     fmt = f"%{item_size}" + ("d" if integer else f".{decimals}f")
     # every item is followed by the separator, the last one of a row by a line break instead
     sep_width = len(sep.encode("utf-8"))
@@ -415,6 +418,12 @@ def save_csv(
     elif data.split == 1:
         _, displs = data.counts_displs()
         offset = offset + displs[data.comm.rank] * (item_size + sep_width)
+
+    if os.path.exists(path) and truncate:
+        # avoid truncating and writing at the same time
+        with collective_errors(data.comm):
+            if data.comm.rank == 0:
+                os.truncate(path, 0)
 
     # MPI.File.Open and Close are collective: a formatting or write error is caught by
     # collective_errors, so every process still reaches Close

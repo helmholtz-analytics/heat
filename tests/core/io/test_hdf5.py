@@ -343,6 +343,21 @@ class TestHDF5(IOTestCase):
         np.testing.assert_array_equal(loaded.numpy(), data)
         comm.Barrier()
 
+    def test_load_multiple_hdf5_allocation_error(self):
+        """A rank that cannot allocate its slab reports the failure to all callers."""
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        if comm.rank == 0:
+            with h5py.File(os.path.join(folder, "data.h5"), "w") as handle:
+                handle["data"] = np.arange(comm.size)
+        comm.Barrier()
+        with mock.patch.object(hdf5.factories, "empty", wraps=hdf5.factories.empty) as allocate:
+            if comm.rank == comm.size - 1:
+                allocate.side_effect = MemoryError("cannot allocate local shard")
+            with self.assertRaisesRegex(MemoryError, "cannot allocate local shard"):
+                ht.load_multiple_hdf5(folder, "data", dtype=ht.int64)
+        comm.Barrier()
+
     def test_load_multiple_hdf5_comm_device(self):
         data = np.arange(30, dtype=np.float32).reshape(10, 3)
         self._write_multiple_hdf5(data, [4, 7])

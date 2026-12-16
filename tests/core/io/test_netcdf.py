@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Iterable
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import torch
@@ -286,6 +286,48 @@ class TestNetCDF(IOTestCase):
                     expected = reference[file_slices][local_slices]
                     np.testing.assert_array_equal(reference[key].reshape(expected.shape), expected)
         comm.Barrier()
+
+    def test_save_netcdf_scalar(self):
+        """A scalar has no shard axis, even with multiple ranks."""
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "scalar.nc")
+        ht.save_netcdf(ht.array(7), path, "value")
+        with nc.Dataset(path) as handle:
+            self.assertEqual(handle["value"].shape, ())
+            self.assertEqual(handle["value"][...].item(), 7)
+        ht.MPI_WORLD.Barrier()
+
+    def test_parallel_unlimited_write_has_one_collective_attempt(self):
+        """All ranks set collective mode before an unlimited write, with no local retry."""
+        comm = ht.MPI_WORLD
+        var, dim = MagicMock(), MagicMock()
+        dim.isunlimited.return_value = True
+        var.get_dims.return_value = (dim,)
+        if comm.rank == comm.size - 1:
+            var.__setitem__.side_effect = RuntimeError("parallel write failed")
+        with (
+            patch.object(netcdf, "netcdf_has_parallel", return_value=True),
+            patch.object(nc, "Dataset"),
+            patch.object(netcdf, "_get_or_create_variable", return_value=var),
+            patch.object(netcdf, "_merge_slices", side_effect=lambda *args: args[3]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "parallel write failed"):
+                ht.save_netcdf(ht.arange(2 * comm.size), "parallel.nc", "value")
+        self.assertEqual(var.mock_calls[1], call.set_collective(True))
+        var.__setitem__.assert_called_once()
+        self.assertEqual(var.__setitem__.call_args.args[1].shape, (2,))
+
+    def test_reverse_selection_with_empty_shard(self):
+        """An empty shard in a reverse slice must not select the entire variable."""
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "reverse.nc")
+        ht.save_netcdf(ht.arange(3), path, "value")
+        ht.save_netcdf(
+            ht.arange(3, split=0) + 4, path, "value", mode="r+", file_slices=slice(None, None, -1)
+        )
+        with nc.Dataset(path) as handle:
+            np.testing.assert_array_equal(handle["value"][:], [6, 5, 4])
+        ht.MPI_WORLD.Barrier()
 
     def test_save_netcdf_exception(self):
         # netcdf support is optional

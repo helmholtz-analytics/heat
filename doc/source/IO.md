@@ -133,6 +133,10 @@ flowchart TD
 
 The columns are the formats and the rows are the features. "Slab" means the part of the array a rank holds: for a load, what `comm.chunk(gshape, split)` assigns to it; for a save, its shard as given by `counts_displs()`, which need not be balanced.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:63473ee24bf5dd6a2208cb42414063984f983f8f6a94b2b5ea168b9915bf6aea -->
+
 | | CSV | HDF5 | netCDF4 | Zarr | `.npy` folder |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Extensions** | `.csv` | `.h5`, `.hdf5` | `.nc`, `.nc4` | `.zarr` | none (directory, not registered) |
@@ -142,12 +146,14 @@ The columns are the formats and the rows are the features. "Slab" means the part
 | **Parallel read** | `split=0`: each rank reads its own byte range plus the byte before it, and parses the lines that start there, up to the first line start of the next rank that has one. The result is rebalanced. `split=None` or `1`: every rank parses the whole file; with `1` it keeps only its own columns. | Each rank reads its own slab of the (sliced) dataset. Reads are independent, so no MPI driver is needed. | Collective open with `parallel=True` if netCDF4 was built with parallel support. Otherwise each rank opens the file independently. Either way each rank reads only its own slab. | Single array: each rank reads only its region of the (sliced) array. Wildcard `variable`: whole arrays are distributed over the ranks like files (`split_file_indices`), concatenated along `split`, and the result is rebalanced. | Each rank reads whole files. |
 | **Parallel write** | MPI-IO: every rank calls `Write_at` at precomputed byte offsets. Unsplit data: rank 0 writes. | With MPI-enabled h5py (`driver="mpio"`). | With parallel netCDF4 (`parallel=True`). | Split data: every rank writes its slab. Chunks are aligned to rank boundaries, so no two ranks share a chunk. Unsplit data: rank 0 writes. | n/a |
 | **Serial fallback** | not needed | Split data: `serialized_writes`. Unsplit data: rank 0 writes inside `collective_errors`. | `serialized_writes`. Unsplit data: only rank 0 writes, inside the ring. | not needed | n/a |
-| **`slices`** | no | `slices`: one `slice` or `None` per leading axis, step 1 only. More entries than dimensions raise `ValueError`. | Load: no. Save: `file_slices` chooses the region of the variable that is written. | `slices`: a slice, or one `slice` or `None` per leading axis, any step. More entries than dimensions raise `ValueError`. Not combinable with a wildcard. | no |
+| **`slices`** | no | `slices`: one `slice` or `None` per leading axis, step 1 only. More entries than dimensions raise `ValueError`. | Load: no. Save: `file_slices` chooses the region of the variable that is written. | `slices`: a slice, or one `slice` or `None` per leading axis, positive steps only. More entries than dimensions raise `ValueError`. Not combinable with a wildcard. | no |
 | **`dtype` (default)** | Load: `ht.float32`. Save: values are formatted according to `data.dtype` (integer or floating). | Load: `None`, i.e. the dataset's dtype. Save: `None`, i.e. `data.dtype`; also accepts a heat type, a `torch.dtype` or a string, passed to h5py by name. | Load: `ht.float32`. Save: always `data.dtype`. | Load: `None`, i.e. the stored dtype (wildcard: inferred from the arrays read). Save: always `data.dtype`. | `ht.int32` |
 | **Default `split`** | `None` | `None` | `None` | `None` | `0` |
 | **Supported `split`** | `None`, `0`, `1` (no negative axes). Saving supports only 1-D and 2-D data. | `None` or any axis, including negative ones | `None` or any axis, including negative ones | `None` or any axis, including negative ones. A wildcard needs an `int`. | Any axis. `None` only on one process. |
 | **Modes / append** | `truncate=True` overwrites the file. There is no append. | `mode`: `"w"` (default), `"a"` or `"r+"` | `mode`: `"w"` (default), `"a"` or `"r+"`. `is_unlimited` and `file_slices` allow appending along unlimited dimensions. | `overwrite=False`: an existing path raises `RuntimeError`. | n/a |
 | **`DNDarray` method** | `save_csv` | `save_hdf5` | `save_netcdf` | `save_zarr` | none |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ---
 
@@ -230,7 +236,13 @@ sequenceDiagram
     Note over R0,Rp: collective_errors: allreduce of the failure flag
 ```
 
-Each rank's region comes from `utils.write_slices(data)`. For split data that is the rank's own shard, taken from `counts_displs()`, so unbalanced arrays are written as they are, without rebalancing. For unsplit data every rank holds a full copy and writes only its axis-0 chunk (`comm.chunk(gshape, 0)`), so the write is still spread over the ranks. Parallel `save_hdf5` and `save_netcdf` use it for all data, and their serial branches use it for split data; in the serial branches, unsplit data is written whole by rank 0. In parallel `save_hdf5` and `save_netcdf` the whole block, from the open to the close, runs inside `collective_errors`. Zarr and CSV have no collective open. In `save_zarr`, rank 0 creates the store with chunk boundaries aligned to the slabs, inside `collective_errors`. Then every rank opens the store with `"r+"` and writes its slab, again inside `collective_errors`. In `save_csv`, rank 0 first truncates an existing file (if `truncate=True`) inside `collective_errors`. Every rank then computes the byte offset of its rows from O(p) metadata (`counts_displs`, and the global min and max that fix the field width) and opens the file with the collective `MPI.File.Open`. Inside one `collective_errors` block, rank 0 writes the header, and every rank formats and writes its rows with `Write_at` in batches of `_BATCH_ROWS` rows, so the formatted text never takes more memory than one batch. The file is closed in a `finally`, so every rank reaches the collective `Close` even after a failure.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e034bfe9bb450cd452ccffa8e1d645c97033276320ac73563ce3e69735e3d2a2 -->
+
+Each rank's region comes from `utils.write_slices(data)`. For split data that is the rank's own shard, taken from `counts_displs()`, so unbalanced arrays are written as they are, without rebalancing. For unsplit data every rank holds a full copy and writes only its axis-0 chunk (`comm.chunk(gshape, 0)`), so the write is still spread over the ranks. Parallel `save_hdf5` and `save_netcdf` use it for data with a shard axis, and their serial branches use it for split data; in the serial branches, unsplit data is written whole by rank 0. In parallel `save_hdf5` and `save_netcdf` the whole block, from the open to the close, runs inside `collective_errors`. Zarr and CSV have no collective open. In `save_zarr`, rank 0 creates the store with chunk boundaries aligned to the slabs, inside `collective_errors`. Then every rank opens the store with `"r+"` and writes its slab, again inside `collective_errors`. In `save_csv`, every rank computes the field width and byte offset using local values and shared metadata. Rank 0 then truncates an existing file (if `truncate=True`) inside `collective_errors` before the ranks open the file with the collective `MPI.File.Open`. Inside one `collective_errors` block, rank 0 writes the header, and every rank formats and writes its rows with `Write_at` in batches of `_BATCH_ROWS` rows, so the formatted text never takes more memory than one batch. The file is closed in a `finally`, so every rank reaches the collective `Close` even after a failure.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Serialized writes: `serialized_writes(comm)`
 
@@ -303,12 +315,17 @@ The example adds a format `myformat`, with extension `.myf`, backed by a fiction
 
 **1. Create `heat/core/io/myformat.py`.** Define the functions at module level, gate `__all__` on `is_installed`, call `require_dependency` inside every function, and register the format at the bottom of the module.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:4ce157c426b8bfc554a9668320a949f5339eef1c8b9632b627ac885bcd955f1d -->
+
 ```python
 """Reading and writing Heat arrays in the MyFormat format."""
 
 from __future__ import annotations
 
-from typing import Any, Optional, Type, Union
+from types import EllipsisType
+from typing import Any, Optional, Type, Union, Tuple
 
 import torch
 
@@ -398,7 +415,8 @@ def load_myformat(
 
 
 def _write_slab(
-    mylib: Any, data: DNDarray, path: str, variable: str, mode: str, **kwargs: Any
+    mylib: Any, data: DNDarray, path: str, variable: str, mode: str,
+    key: Tuple[slice, ...] | EllipsisType, **kwargs: Any
 ) -> None:
     """
     Writes this process' slab of ``data`` to ``variable``; rank 0 creates the variable.
@@ -415,13 +433,12 @@ def _write_slab(
         Name of the variable the data is saved to.
     mode : str
         File access mode used by rank 0; the other ranks open the file with ``"r+"``.
+    key : tuple of slice or Ellipsis
+        The local shard selection, or the entire array for replicated data.
     **kwargs : Any
         Additional arguments passed to ``mylib.File.create_array``.
     """
     rank = data.comm.rank
-    # split data: this process' shard, also when unbalanced (comm.chunk would assume balance);
-    # replicated data is written whole, by rank 0 only
-    key = write_slices(data) if data.split is not None else Ellipsis
     with mylib.File(path, mode if rank == 0 else "r+") as handle:
         if rank == 0:
             target = handle.create_array(variable, data.gshape, data.dtype.char(), **kwargs)
@@ -469,18 +486,22 @@ def save_myformat(
         # replicated data: rank 0 writes it, and every rank learns about a failure
         with collective_errors(data.comm):
             if data.comm.rank == 0:
-                _write_slab(mylib, data, path, variable, mode, **kwargs)
+                _write_slab(mylib, data, path, variable, mode, Ellipsis, **kwargs)
         return
 
+    # Counts for an unbalanced array may need communication across every rank.
+    key = write_slices(data)
     with serialized_writes(data.comm) as should_write:
         if should_write:
-            _write_slab(mylib, data, path, variable, mode, **kwargs)
+            _write_slab(mylib, data, path, variable, mode, key, **kwargs)
 
 
 register_format(
     "myformat", EXTENSIONS, dependency="mylib", loader=load_myformat, saver=save_myformat
 )
 ```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The saver's first parameter must be the array, because `register_format` binds the saver itself as `DNDarray.save_myformat` (when `mylib` is installed), with `self` passed as `data`. If `mylib` supports MPI-IO, add a cached capability probe next to `hdf5_has_mpi()` in `core/_config.py`. On the parallel branch, open the file collectively with `comm=data.comm.handle` inside `collective_errors`, and have every rank write its own slab. Call `warn_serial_io` only on the serial branch.
 
@@ -563,7 +584,13 @@ class TestMyFormat(IOTestCase):
             ht.save_myformat(ht.zeros(3), "data.myf", "DATA", mode="x")
 ```
 
-**6. Run the I/O tests** on 1 to 5 processes. Runs with 3 and 5 processes exercise unbalanced and empty shards:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:dfd1c606c0b01938aadc7bd112771d1d033eb861e689a6bfe61b8e12872f365a -->
+
+**6. Update and run the I/O tests.** In `tests/core/io/test_io.py`, add `myformat` to the expected `available_formats()` mapping in the optional dependency probe, with the result appropriate to the simulated environment. If MyFormat needs `mylib`, add it to the blocked dependencies and expect `False`. Update the exact export-set test for the new public names, conditional on dependency presence where appropriate. Run the I/O tests on 1 to 5 processes; runs with 3 and 5 processes exercise unbalanced and empty shards:
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```bash
 for n in 1 2 3 4 5; do mpirun -n $n python -m pytest tests/core/io -q; done
@@ -593,7 +620,13 @@ Breaking changes compared with `main`:
 Limitations:
 
 - **The netCDF and HDF5 `dtype` defaults differ.** `load_netcdf` defaults to `ht.float32`, while `load_hdf5` uses the dataset's dtype. `save_netcdf` and `save_zarr` always store `data.dtype`, while `save_hdf5` takes a `dtype` and passes it to h5py by name.
-- **`load_hdf5` supports only slices with step 1.** `load_zarr` supports any step.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b31025a869e7008bf19db3a82f36d86c83ee97d1ba3fce28858e11e4a5eb716e -->
+
+- **`load_hdf5` supports only slices with step 1.** `load_zarr` supports only positive steps.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **`load_netcdf` has no `slices` argument.** `save_netcdf` has `file_slices`, which chooses the region that is written.
 - **Parallel HDF5 and netCDF writes need MPI builds:** h5py built against parallel HDF5, and netCDF4 built with parallel support. Otherwise writes are serialized through the token ring, which is slower, and `warn_serial_io` emits an `ImportWarning` once per library.
 - **`.npy` has no saver,** and `load_npy_from_path` and `load_csv_from_folder` are not rebalanced. They also need at least as many files as processes.

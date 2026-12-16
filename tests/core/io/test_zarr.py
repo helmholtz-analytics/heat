@@ -359,6 +359,18 @@ class TestZarrFormat(IOTestCase):
 
                 ht.MPI_WORLD.Barrier()
 
+    def test_save_zarr_scalar(self):
+        """Ellipsis assignment also writes a zero-dimensional store."""
+        import zarr
+
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "scalar.zarr")
+        ht.save_zarr(ht.array(7), path)
+        stored = zarr.open_array(path, mode="r")
+        self.assertEqual(stored.shape, ())
+        self.assertEqual(stored[...].item(), 7)
+        ht.MPI_WORLD.Barrier()
+
     def test_save_zarr_2d_split0(self):
 
         import zarr
