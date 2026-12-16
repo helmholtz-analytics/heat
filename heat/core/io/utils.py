@@ -258,7 +258,9 @@ def propagate_failure(
     Raises
     ------
     BaseException
-        The original exception on the reporting rank, and a copy or a diagnostic on peers.
+        The original exception on the reporting rank. Peers raise a copy of it, with the
+        note ``"raised by process rank <root>"`` added, or a ``RuntimeError`` naming the
+        rank and the error if it cannot be pickled.
     """
     failed = comm.allreduce(failed, op=MPI.MAX)
     if not failed:
@@ -282,10 +284,10 @@ def propagate_failure(
     if payload is not None:
         try:
             remote_error = MPI.pickle.loads(payload)
-            remote_error.args = (f"raised by process rank {root}", *remote_error.args)
         except Exception:  # noqa: BLE001
             pass
         else:
+            remote_error.add_note(f"raised by process rank {root}")
             raise remote_error from None
     raise RuntimeError(f"raised by process rank {root}: {diagnostic}") from None
 

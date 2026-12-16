@@ -1,5 +1,6 @@
 """Tests for the helpers shared by the file-format modules of ``heat.core.io``."""
 
+import errno
 import itertools
 import os
 import time
@@ -187,6 +188,21 @@ class TestIOUtils(TestCase):
             with utils.serialized_writes(comm):
                 if comm.rank == comm.size - 1:
                     raise LocalError("write failed")
+
+    def test_propagate_failure_keeps_the_error_and_notes_the_rank(self):
+        """Peers raise an equal copy, with the failing rank in a note rather than in args."""
+        comm = ht.MPI_WORLD
+        root = comm.size - 1
+        error = FileNotFoundError(errno.ENOENT, "No such file or directory", "missing.h5")
+        with self.assertRaises(FileNotFoundError) as caught:
+            utils.propagate_failure(comm, root + 1 if comm.rank == root else 0, error)
+        self.assertEqual(caught.exception.errno, errno.ENOENT)
+        self.assertEqual(caught.exception.filename, "missing.h5")
+        self.assertEqual(str(caught.exception), str(error))
+        if comm.rank == root:
+            self.assertIs(caught.exception, error)
+        else:
+            self.assertEqual(caught.exception.__notes__, [f"raised by process rank {root}"])
 
     def test_propagate_failure_with_unprintable_error(self):
         """Peers get the type name when the error can neither be printed nor pickled."""
