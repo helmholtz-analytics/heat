@@ -42,6 +42,15 @@ class TestRegistry(TestCase):
         with self.assertRaises(ValueError):
             _registry.register_format("conflicting", {".CSV"})
 
+    def test_register_normalises_extension_case(self):
+        """Extensions are stored lower-case, so lookups and conflicts ignore case."""
+        spec = _registry.register_format("heat_upper", [".TXT"], loader=lambda path: None)
+        self.assertEqual(spec.extensions, frozenset({".txt"}))
+        for path in ("data.txt", "DATA.TXT"):
+            self.assertIs(_registry.spec_for_path(path), spec)
+        with self.assertRaisesRegex(ValueError, "heat_upper"):
+            _registry.register_format("heat_lower", {".txt"}, loader=lambda path: None)
+
     def test_register_allows_reregistering_same_format(self):
         spec = _registry.register_format("csv", {".csv"}, loader=lambda path: None)
         self.assertEqual(spec.name, "csv")
@@ -49,6 +58,8 @@ class TestRegistry(TestCase):
     def test_supports_rejects_broken_dependency(self):
         """A dependency with a module spec can still fail at import time."""
         dependency = "heat_broken_io_dependency"
+        # the failed import is cached, which would make a repeated run see no import
+        self.addCleanup(_config._import_optional.cache_clear)
         _registry.register_format(
             "heat_broken", {".HEATBROKEN"}, dependency=dependency, loader=lambda path: None
         )

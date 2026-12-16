@@ -62,6 +62,18 @@ class TestZarr(TestCase):
         self.assertEqual(loaded.lshape, expected.shape)
         np.testing.assert_array_equal(loaded.numpy(), expected)
 
+    def test_slices_generator_with_explicit_split(self):
+        """A generator of slices is consumed once and still selects the requested rows."""
+        loaded = ht.load_zarr(self.path, slices=(s for s in [slice(2, 4)]), split=0)
+        self.assertEqual(loaded.split, 0)
+        self.assertEqual(loaded.shape, (2, self.SHAPE[1]))
+        np.testing.assert_array_equal(loaded.numpy(), self.data[2:4])
+
+    def test_more_slices_than_dimensions_is_rejected(self):
+        """Slicing more axes than the stored array has is an error."""
+        with self.assertRaisesRegex(ValueError, "more arguments than the length"):
+            ht.load_zarr(self.path, slices=(slice(None),) * 3)
+
     def test_wildcard_without_split_is_rejected(self):
         """Concatenating across files needs an axis, so the None default is an error."""
         with self.assertRaises(ValueError):
@@ -386,6 +398,45 @@ class TestZarrFormat(IOTestCase):
                             open_store.return_value.__setitem__.side_effect = error
                     with self.assertRaisesRegex(OSError, f"{operation} failed"):
                         data.save_zarr(self.ZARR_OUT_PATH, overwrite=True)
+
+    def test_save_zarr_existing_store_raises_on_every_rank(self):
+        """Without ``overwrite``, an existing store is reported on all ranks."""
+        data = ht.arange(8, split=0)
+        data.save_zarr(self.ZARR_OUT_PATH)
+        with self.assertRaisesRegex(RuntimeError, "Given Path already exists."):
+            data.save_zarr(self.ZARR_OUT_PATH)
+
+    def test_save_zarr_after_single_process_resplit(self):
+        """A single-process ``resplit_`` refreshes the counts used to write the store."""
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, f"rank_{ht.MPI_WORLD.rank}.zarr")
+        expected = np.arange(6).reshape((2, 3))
+        data = ht.array(expected, split=0, comm=ht.MPI_SELF)
+        data.save_zarr(path)
+        data.resplit_(1)
+        data.save_zarr(path, overwrite=True)
+        loaded = ht.load_zarr(path, comm=ht.MPI_SELF)
+        np.testing.assert_array_equal(loaded.numpy(), expected)
+        ht.MPI_WORLD.Barrier()
+
+    def test_save_zarr_chunks_align_with_rank_boundaries(self):
+        """Every rank's slab along the split axis starts and ends on a chunk boundary."""
+        import zarr
+
+        comm = ht.MPI_WORLD
+        if comm.size == 1:
+            self.skipTest("Requires at least 2 processes")
+        local = torch.full((2 * (comm.rank + 1), 3), comm.rank)
+        data = ht.array(local, is_split=0)
+        data.save_zarr(self.ZARR_OUT_PATH)
+        counts, offsets = data.counts_displs()
+        chunk = zarr.open_array(self.ZARR_OUT_PATH).chunks
+        self.assertEqual(chunk, (2, 3))
+        for count, offset in zip(counts, offsets):
+            self.assertEqual(count % chunk[0], 0)
+            self.assertEqual(offset % chunk[0], 0)
+        loaded = ht.load_zarr(self.ZARR_OUT_PATH, split=0)
+        np.testing.assert_array_equal(loaded.numpy(), data.numpy())
 
     def test_load_zarr_arguments(self):
 

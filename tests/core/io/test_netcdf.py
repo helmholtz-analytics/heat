@@ -125,6 +125,74 @@ class TestNetCDF(IOTestCase):
         self.assertEqual(loaded.lshape, (2, 3))
         np.testing.assert_array_equal(loaded.numpy(), np.arange(1, 7).reshape((2, 3)))
 
+    def test_wrong_dimension_count_does_not_truncate_file(self):
+        """A bad ``dimension_names`` for ``mode="w"`` raises before the file is opened."""
+        path, variable = self.NETCDF_OUT_PATH, self.NETCDF_VARIABLE
+        expected = np.arange(6).reshape((2, 3))
+        ht.save_netcdf(ht.array(expected, split=0), path, variable)
+        for names in ("row", ("row",)):
+            with self.subTest(names=names):
+                with self.assertRaisesRegex(ValueError, "1 names given for 2 dimensions"):
+                    ht.save_netcdf(ht.zeros((2, 3)), path, variable, dimension_names=names)
+                loaded = ht.load_netcdf(path, variable)
+                np.testing.assert_array_equal(loaded.numpy(), expected)
+        ht.MPI_WORLD.Barrier()
+
+    def test_netcdf_path_without_extension(self):
+        """The direct netCDF API does not require a netCDF file extension."""
+        folder, tmpdir = self.get_tmpdir()
+        expected = np.arange(12, dtype=np.float32).reshape((4, 3))
+        for suffix in ("", ".bin"):
+            for split in (None, 0):
+                with self.subTest(suffix=suffix, split=split):
+                    path = os.path.join(folder, f"data_{split}{suffix}")
+                    ht.save_netcdf(ht.array(expected, split=split), path, self.NETCDF_VARIABLE)
+                    loaded = ht.load_netcdf(path, self.NETCDF_VARIABLE, split=split)
+                    self.assertEqual(loaded.split, split)
+                    np.testing.assert_array_equal(loaded.numpy(), expected)
+        ht.MPI_WORLD.Barrier()
+
+    def test_load_netcdf_split_axis_shorter_than_processes(self):
+        """Processes beyond the length of the split axis hold empty shards."""
+        expected = np.arange(10, dtype=np.float32).reshape((2, 5))
+        ht.save_netcdf(ht.array(expected), self.NETCDF_OUT_PATH, self.NETCDF_VARIABLE)
+        loaded = ht.load_netcdf(self.NETCDF_OUT_PATH, self.NETCDF_VARIABLE, split=0)
+        _, lshape, _ = ht.MPI_WORLD.chunk(expected.shape, 0)
+        self.assertEqual(loaded.lshape, lshape)
+        np.testing.assert_array_equal(loaded.numpy(), expected)
+
+    def test_new_variable_reuses_existing_dimensions(self):
+        """A variable created on existing dimensions shares them instead of failing."""
+        path, names = self.NETCDF_OUT_PATH, ["row", "column"]
+        first = np.arange(6).reshape((2, 3))
+        ht.save_netcdf(ht.array(first, split=0), path, "first", dimension_names=names)
+        ht.save_netcdf(ht.array(first + 1, split=1), path, "second", "a", names)
+        for variable, expected in (("first", first), ("second", first + 1)):
+            np.testing.assert_array_equal(ht.load_netcdf(path, variable).numpy(), expected)
+        if ht.MPI_WORLD.rank == 0:
+            with nc.Dataset(path, "r") as handle:
+                self.assertEqual(list(handle.dimensions), names)
+        ht.MPI_WORLD.Barrier()
+
+    def test_save_split_data_into_expanded_variable(self):
+        """Split data may fill a variable with extra length-1 axes."""
+        path, variable = self.NETCDF_OUT_PATH, self.NETCDF_VARIABLE
+        ht.save_netcdf(ht.zeros((4, 1, 3), dtype=ht.int32), path, variable)
+        ht.save_netcdf(ht.array([7], split=0), path, variable, "r+", file_slices=(1, 0, 2))
+        expected = np.zeros((4, 1, 3), dtype=np.int32)
+        expected[1, 0, 2] = 7
+        np.testing.assert_array_equal(ht.load_netcdf(path, variable).numpy(), expected)
+        ht.MPI_WORLD.Barrier()
+
+        with self.assertRaisesRegex(ValueError, "differ in non-empty dimensions"):
+            ht.save_netcdf(
+                ht.zeros((3, 4), dtype=ht.int32, split=0),
+                path,
+                variable,
+                "r+",
+                file_slices=(slice(None), 0, slice(None)),
+            )
+
     def test_save_netcdf_exception(self):
         # netcdf support is optional
 

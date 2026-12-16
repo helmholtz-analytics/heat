@@ -81,6 +81,83 @@ class TestCSV(IOTestCase):
         with self.assertRaises(TypeError):
             ht.load_csv(self.CSV_PATH, header_lines="3", sep=";", split=0)
 
+    def test_load_csv_rejects_invalid_split(self):
+        """Only ``None``, 0 and 1 are valid split axes for CSV files."""
+        with self.assertRaisesRegex(ValueError, "split must be in"):
+            ht.load_csv(self.CSV_PATH, sep=";", split=2)
+
+    def test_load_csv_split_1_skips_header_lines(self):
+        """Column-wise loading starts after the header lines."""
+        loaded = ht.load_csv(self.CSV_PATH, sep=";", header_lines=9, split=1)
+        self.assertEqual(loaded.split, 1)
+        np.testing.assert_array_equal(loaded.numpy(), self.IRIS[9:].cpu().numpy())
+
+    def test_load_csv_line_terminators_on_single_process(self):
+        """The byte-range reader of ``split=0`` handles ``\\r\\n`` and bare ``\\r`` endings."""
+        folder, tmpdir = self.get_tmpdir()
+        expected = np.arange(12, dtype=np.float32).reshape((4, 3)) - 5.5
+        lines = ["# header", *(",".join(str(value) for value in row) for row in expected)]
+        for name, ending in (("crlf", "\r\n"), ("cr", "\r")):
+            with self.subTest(ending=name):
+                path = os.path.join(folder, f"{name}_{ht.MPI_WORLD.rank}.csv")
+                with open(path, "w", newline="") as handle:
+                    handle.write(ending.join(lines) + ending)
+                loaded = ht.load_csv(path, header_lines=1, split=0, comm=ht.MPI_SELF)
+                np.testing.assert_array_equal(loaded.numpy(), expected)
+        ht.MPI_WORLD.Barrier()
+
+    def test_save_csv_comm_keeps_its_position(self):
+        """``comm`` stays between ``encoding`` and ``truncate`` in the positional order."""
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "positional.csv")
+        ht.save_csv(ht.arange(20, split=0), path)
+        ht.save_csv(ht.arange(3, split=0), path, None, ",", -1, "utf-8", None)
+        with open(path) as handle:
+            self.assertEqual(handle.read(), "0\n1\n2\n")
+
+        path = os.path.join(folder, "keyword.csv")
+        ht.save(ht.arange(3, split=0), path, comm=None)
+        np.testing.assert_array_equal(ht.load(path).numpy(), [[0], [1], [2]])
+        ht.MPI_WORLD.Barrier()
+
+    def test_save_csv_header_lines_with_newline(self):
+        """Header lines that already end in a newline are not given a second one."""
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "header.csv")
+        ht.save_csv(ht.arange(3, split=0), path, header_lines=["a\n", "b"])
+        with open(path) as handle:
+            self.assertEqual(handle.read(), "a\nb\n0\n1\n2\n")
+        ht.MPI_WORLD.Barrier()
+
+    def test_save_csv_float_decimals(self):
+        """Floats get 7 or 15 decimals by default, or the number requested."""
+        folder, tmpdir = self.get_tmpdir()
+        values = np.array([[1.5, -2.25], [0.75, 3.0]])
+        cases = [(ht.float32, -1, 7), (ht.float32, 2, 2)]
+        if not self.is_mps:
+            cases.append((ht.float64, -1, 15))
+        for dtype, decimals, digits in cases:
+            with self.subTest(dtype=dtype, decimals=decimals):
+                path = os.path.join(folder, f"{dtype.__name__}_{decimals}.csv")
+                ht.save_csv(ht.array(values, dtype=dtype, split=0), path, decimals=decimals)
+                with open(path) as handle:
+                    fields = [field.strip() for line in handle for field in line.split(",")]
+                self.assertEqual([len(field.split(".")[1]) for field in fields], [digits] * 4)
+                np.testing.assert_array_equal([float(field) for field in fields], values.ravel())
+        ht.MPI_WORLD.Barrier()
+
+    def test_save_csv_exception(self):
+        """Invalid argument types and split axes are rejected before writing."""
+        data = ht.arange(4)
+        with self.assertRaises(TypeError):
+            ht.save_csv(data, 1)
+        with self.assertRaises(TypeError):
+            ht.save_csv(data, self.CSV_OUT_PATH, sep=1)
+        with self.assertRaises(TypeError):
+            ht.save_csv(data, self.CSV_OUT_PATH, header_lines=1)
+        with self.assertRaisesRegex(ValueError, "split must be in"):
+            ht.save_csv(ht.zeros((2, 2, 2), split=2), self.CSV_OUT_PATH)
+
     @unittest.skipIf(
         len(TestCase.get_hostnames()) > 1 and not os.environ.get("TMPDIR"),
         "Requires the environment variable 'TMPDIR' to point to a globally accessible path. Otherwise the test will be skiped on multi-node setups.",

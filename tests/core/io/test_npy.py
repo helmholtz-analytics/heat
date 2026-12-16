@@ -75,6 +75,19 @@ class TestNPY(IOTestCase):
             ht.load_npy_from_path(path, split=0)
         comm.Barrier()
 
+    def test_load_npy_split_none_on_single_process(self):
+        """``split=None`` flattens the files and concatenates them in sorted order."""
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, str(ht.MPI_WORLD.rank))
+        os.mkdir(path)
+        arrays = [np.arange(6).reshape((2, 3)) + 10 * i for i in range(3)]
+        for i in (2, 0, 1):
+            np.save(os.path.join(path, f"{i}.npy"), arrays[i])
+        loaded = ht.load_npy_from_path(path, split=None, comm=ht.MPI_SELF)
+        self.assertIsNone(loaded.split)
+        np.testing.assert_array_equal(loaded.numpy(), np.concatenate(arrays, None))
+        ht.MPI_WORLD.Barrier()
+
     def test_load_npy_exception(self):
         with self.assertRaises(TypeError):
             ht.load_npy_from_path(path=1, split=0)

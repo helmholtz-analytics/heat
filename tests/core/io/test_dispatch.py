@@ -83,6 +83,16 @@ class TestDispatch(IOTestCase):
         with self.assertRaises(ValueError):
             ht.load("iris", "data")
 
+    def test_unknown_extension_is_rejected(self):
+        """Only the format-specific functions accept paths without a known extension."""
+        data = ht.arange(3)
+        for path in ("data.bin", "data"):
+            with self.subTest(path=path):
+                with self.assertRaises(ValueError):
+                    ht.save(data, path)
+        with self.assertRaises(ValueError):
+            ht.load("data.bin")
+
     # catch-all save
 
     def test_save(self):

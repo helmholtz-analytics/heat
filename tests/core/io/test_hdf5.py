@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 import heat as ht
+from heat.core.io import hdf5
 
 from ._base import IOTestCase
 
@@ -107,6 +108,39 @@ class TestHDF5(IOTestCase):
                     handle[self.HDF5_DATASET], dtype=torch.int32, device=self.device.torch_device
                 )
             self.assertTrue((local_data.larray == comparison).all())
+
+    def test_serial_save_hdf5_ring_only_for_split_data(self):
+        """Without parallel HDF5, replicated data is written by rank 0 alone."""
+        comm = ht.MPI_WORLD
+        path = self.HDF5_OUT_PATH
+        expected = np.arange(10)
+        with (
+            mock.patch.object(hdf5, "hdf5_has_mpi", return_value=False),
+            mock.patch.object(hdf5, "serialized_write", wraps=hdf5.serialized_write) as ring,
+        ):
+            for split, ring_calls in ((None, 0), (0, 1)):
+                with self.subTest(split=split):
+                    ht.save_hdf5(ht.array(expected, split=split), path, self.HDF5_DATASET)
+                    self.assertEqual(ring.call_count, ring_calls)
+                    comm.Barrier()
+                    with h5py.File(path, "r") as handle:
+                        np.testing.assert_array_equal(handle[self.HDF5_DATASET][...], expected)
+                    comm.Barrier()
+
+    def test_hdf5_path_without_extension(self):
+        """The direct HDF5 API does not require an HDF5 file extension."""
+        folder, tmpdir = self.get_tmpdir()
+        expected = np.arange(12, dtype=np.float32).reshape((4, 3))
+        for suffix in ("", ".bin"):
+            for split in (None, 0):
+                with self.subTest(suffix=suffix, split=split):
+                    path = os.path.join(folder, f"data_{split}{suffix}")
+                    ht.save_hdf5(ht.array(expected, split=split), path, self.HDF5_DATASET)
+                    ht.MPI_WORLD.Barrier()
+                    loaded = ht.load_hdf5(path, self.HDF5_DATASET, split=split)
+                    self.assertEqual(loaded.split, split)
+                    np.testing.assert_array_equal(loaded.numpy(), expected)
+        ht.MPI_WORLD.Barrier()
 
     def test_save_hdf5_exception(self):
         # HDF5 support is optional

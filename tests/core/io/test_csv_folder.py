@@ -94,3 +94,39 @@ class TestCSVFolder(IOTestCase):
             with self.assertRaises(RuntimeError):
                 ht.load_csv_from_folder(path, dtype=ht.int64, split=0)
             ht.MPI_WORLD.Barrier()
+
+    def test_load_csv_from_folder_split_none(self):
+        """``split=None`` flattens in file order on one process and is rejected on several."""
+        import pandas as pd
+
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, str(ht.MPI_WORLD.rank))
+        os.mkdir(path)
+        arrays = [np.arange(4).reshape((2, 2)) + 10 * i for i in range(3)]
+        for i in (2, 0, 1):
+            pd.DataFrame(arrays[i], columns=["A", "B"]).to_csv(
+                os.path.join(path, f"{i}.csv"), index=False
+            )
+        loaded = ht.load_csv_from_folder(path, split=None, comm=ht.MPI_SELF)
+        self.assertIsNone(loaded.split)
+        np.testing.assert_array_equal(loaded.numpy(), np.concatenate(arrays, None))
+        if ht.MPI_WORLD.size > 1:
+            with self.assertRaisesRegex(ValueError, "split=None"):
+                ht.load_csv_from_folder(path, split=None)
+        ht.MPI_WORLD.Barrier()
+
+    def test_load_csv_from_folder_bad_shard(self):
+        """An unreadable file stops every rank before array assembly."""
+        import pandas as pd
+
+        path, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        if comm.rank == 0:
+            for i in range(comm.size):
+                pd.DataFrame({"A": [i]}).to_csv(os.path.join(path, f"{i:06d}.csv"), index=False)
+            open(os.path.join(path, f"{comm.size - 1:06d}.csv"), "w").close()
+        comm.Barrier()
+
+        with self.assertRaises(pd.errors.EmptyDataError):
+            ht.load_csv_from_folder(path, split=0)
+        comm.Barrier()

@@ -11,6 +11,14 @@ from heat.core.io import utils
 from heat.testing.basic_test import TestCase
 
 
+class TwoArgumentError(Exception):
+    """Pickles by reference, but unpickling calls ``__init__`` with one argument."""
+
+    def __init__(self, message, detail):
+        super().__init__(message)
+        self.detail = detail
+
+
 class TestIOUtils(TestCase):
     """Tests for :mod:`heat.core.io.utils`."""
 
@@ -158,6 +166,44 @@ class TestIOUtils(TestCase):
 
         with self.assertRaises(ValueError):
             utils.serialized_write(comm, True, lambda: None, write_other)
+
+    def test_propagate_failure_with_unprintable_error(self):
+        """Peers get the type name when the error can neither be printed nor pickled."""
+        comm = ht.MPI_WORLD
+        root = comm.size - 1
+
+        class UnprintableError(Exception):
+            def __str__(self):
+                raise TypeError("cannot print")
+
+        if comm.rank == root:
+            error = UnprintableError()
+            with self.assertRaises(UnprintableError) as caught:
+                utils.propagate_failure(comm, root + 1, error)
+            self.assertIs(caught.exception, error)
+        else:
+            with self.assertRaises(RuntimeError) as caught:
+                utils.propagate_failure(comm, 0)
+            self.assertEqual(
+                str(caught.exception), f"raised by process rank {root}: UnprintableError"
+            )
+
+    def test_propagate_failure_with_error_that_cannot_be_unpickled(self):
+        """Peers fall back to the diagnostic when the pickled error cannot be rebuilt."""
+        comm = ht.MPI_WORLD
+        root = comm.size - 1
+        if comm.rank == root:
+            error = TwoArgumentError("write failed", "detail")
+            with self.assertRaises(TwoArgumentError) as caught:
+                utils.propagate_failure(comm, root + 1, error)
+            self.assertIs(caught.exception, error)
+        else:
+            with self.assertRaises(RuntimeError) as caught:
+                utils.propagate_failure(comm, 0)
+            self.assertEqual(
+                str(caught.exception),
+                f"raised by process rank {root}: TwoArgumentError: write failed",
+            )
 
 
 if __name__ == "__main__":
