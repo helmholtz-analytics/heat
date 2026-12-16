@@ -1,6 +1,6 @@
 # v1.9.1
 
-Bug fixes: 
+Bug fixes:
 
 * [core] Do not allow iterating over the split axis using the standard `iter(...)` function. by @Berkant03 in https://github.com/helmholtz-analytics/heat/pull/2587
 * [core] fix float16 not mentioned in error message or description by @LeonKaem in https://github.com/helmholtz-analytics/heat/pull/2675
