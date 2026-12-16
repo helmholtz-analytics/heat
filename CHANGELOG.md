@@ -1,5 +1,16 @@
-# v1.9.1 - Heat v1.9.1
+# v1.9.1
 
+Bug fixes: 
+
+* [core] Do not allow iterating over the split axis using the standard `iter(...)` function. by @Berkant03 in https://github.com/helmholtz-analytics/heat/pull/2587
+* [core] fix float16 not mentioned in error message or description by @LeonKaem in https://github.com/helmholtz-analytics/heat/pull/2675
+* [core] Improve `datatype.__new__()` error message by @LeonKaem in https://github.com/helmholtz-analytics/heat/pull/2688
+* [core] Fix split axis resolution for n-d distributed indices by @ClaudiaComito in https://github.com/helmholtz-analytics/heat/pull/2610
+* [Docs] Fix dead links in docstrings and tutorials by @teeps-heisenberg in https://github.com/helmholtz-analytics/heat/pull/2715
+* [core] round: do not modify the input when decimals != 0 by @chaitanya0305 in https://github.com/helmholtz-analytics/heat/pull/2718
+* [core] mean/var: do not reduce float64 and complex data in float32 by @chaitanya0305 in https://github.com/helmholtz-analytics/heat/pull/2728
+* [core] where: do not leak nan/inf from the branch that is not selected by @chaitanya0305 in https://github.com/helmholtz-analytics/heat/pull/2720
+* [core] max/min: propagate NaN across processes by @chaitanya0305 in https://github.com/helmholtz-analytics/heat/pull/2724
 
 # v1.9.0
 
