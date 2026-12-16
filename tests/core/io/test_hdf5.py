@@ -138,7 +138,9 @@ class TestHDF5(IOTestCase):
                     ht.save_hdf5(ht.array(expected, split=split), path, self.HDF5_DATASET)
                     ht.MPI_WORLD.Barrier()
                     loaded = ht.load_hdf5(path, self.HDF5_DATASET, split=split)
+                    _, lshape, _ = ht.MPI_WORLD.chunk(expected.shape, split)
                     self.assertEqual(loaded.split, split)
+                    self.assertEqual(loaded.lshape, lshape)
                     np.testing.assert_array_equal(loaded.numpy(), expected)
         ht.MPI_WORLD.Barrier()
 

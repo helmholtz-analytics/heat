@@ -85,6 +85,7 @@ class TestNPY(IOTestCase):
             np.save(os.path.join(path, f"{i}.npy"), arrays[i])
         loaded = ht.load_npy_from_path(path, split=None, comm=ht.MPI_SELF)
         self.assertIsNone(loaded.split)
+        self.assertEqual(loaded.lshape, (18,))
         np.testing.assert_array_equal(loaded.numpy(), np.concatenate(arrays, None))
         ht.MPI_WORLD.Barrier()
 

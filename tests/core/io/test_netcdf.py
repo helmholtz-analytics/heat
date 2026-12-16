@@ -135,6 +135,8 @@ class TestNetCDF(IOTestCase):
                 with self.assertRaisesRegex(ValueError, "1 names given for 2 dimensions"):
                     ht.save_netcdf(ht.zeros((2, 3)), path, variable, dimension_names=names)
                 loaded = ht.load_netcdf(path, variable)
+                self.assertIsNone(loaded.split)
+                self.assertEqual(loaded.lshape, expected.shape)
                 np.testing.assert_array_equal(loaded.numpy(), expected)
         ht.MPI_WORLD.Barrier()
 
@@ -148,7 +150,9 @@ class TestNetCDF(IOTestCase):
                     path = os.path.join(folder, f"data_{split}{suffix}")
                     ht.save_netcdf(ht.array(expected, split=split), path, self.NETCDF_VARIABLE)
                     loaded = ht.load_netcdf(path, self.NETCDF_VARIABLE, split=split)
+                    _, lshape, _ = ht.MPI_WORLD.chunk(expected.shape, split)
                     self.assertEqual(loaded.split, split)
+                    self.assertEqual(loaded.lshape, lshape)
                     np.testing.assert_array_equal(loaded.numpy(), expected)
         ht.MPI_WORLD.Barrier()
 
@@ -158,6 +162,7 @@ class TestNetCDF(IOTestCase):
         ht.save_netcdf(ht.array(expected), self.NETCDF_OUT_PATH, self.NETCDF_VARIABLE)
         loaded = ht.load_netcdf(self.NETCDF_OUT_PATH, self.NETCDF_VARIABLE, split=0)
         _, lshape, _ = ht.MPI_WORLD.chunk(expected.shape, 0)
+        self.assertEqual(loaded.split, 0)
         self.assertEqual(loaded.lshape, lshape)
         np.testing.assert_array_equal(loaded.numpy(), expected)
 
@@ -168,7 +173,10 @@ class TestNetCDF(IOTestCase):
         ht.save_netcdf(ht.array(first, split=0), path, "first", dimension_names=names)
         ht.save_netcdf(ht.array(first + 1, split=1), path, "second", "a", names)
         for variable, expected in (("first", first), ("second", first + 1)):
-            np.testing.assert_array_equal(ht.load_netcdf(path, variable).numpy(), expected)
+            loaded = ht.load_netcdf(path, variable)
+            self.assertIsNone(loaded.split)
+            self.assertEqual(loaded.lshape, expected.shape)
+            np.testing.assert_array_equal(loaded.numpy(), expected)
         if ht.MPI_WORLD.rank == 0:
             with nc.Dataset(path, "r") as handle:
                 self.assertEqual(list(handle.dimensions), names)
@@ -181,7 +189,10 @@ class TestNetCDF(IOTestCase):
         ht.save_netcdf(ht.array([7], split=0), path, variable, "r+", file_slices=(1, 0, 2))
         expected = np.zeros((4, 1, 3), dtype=np.int32)
         expected[1, 0, 2] = 7
-        np.testing.assert_array_equal(ht.load_netcdf(path, variable).numpy(), expected)
+        loaded = ht.load_netcdf(path, variable)
+        self.assertIsNone(loaded.split)
+        self.assertEqual(loaded.lshape, expected.shape)
+        np.testing.assert_array_equal(loaded.numpy(), expected)
         ht.MPI_WORLD.Barrier()
 
         with self.assertRaisesRegex(ValueError, "differ in non-empty dimensions"):

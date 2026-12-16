@@ -109,6 +109,7 @@ class TestCSVFolder(IOTestCase):
             )
         loaded = ht.load_csv_from_folder(path, split=None, comm=ht.MPI_SELF)
         self.assertIsNone(loaded.split)
+        self.assertEqual(loaded.lshape, (12,))
         np.testing.assert_array_equal(loaded.numpy(), np.concatenate(arrays, None))
         if ht.MPI_WORLD.size > 1:
             with self.assertRaisesRegex(ValueError, "split=None"):

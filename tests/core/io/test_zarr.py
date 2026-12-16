@@ -65,8 +65,10 @@ class TestZarr(TestCase):
     def test_slices_generator_with_explicit_split(self):
         """A generator of slices is consumed once and still selects the requested rows."""
         loaded = ht.load_zarr(self.path, slices=(s for s in [slice(2, 4)]), split=0)
+        _, lshape, _ = ht.MPI_WORLD.chunk((2, self.SHAPE[1]), 0)
         self.assertEqual(loaded.split, 0)
         self.assertEqual(loaded.shape, (2, self.SHAPE[1]))
+        self.assertEqual(loaded.lshape, lshape)
         np.testing.assert_array_equal(loaded.numpy(), self.data[2:4])
 
     def test_more_slices_than_dimensions_is_rejected(self):
@@ -416,6 +418,8 @@ class TestZarrFormat(IOTestCase):
         data.resplit_(1)
         data.save_zarr(path, overwrite=True)
         loaded = ht.load_zarr(path, comm=ht.MPI_SELF)
+        self.assertIsNone(loaded.split)
+        self.assertEqual(loaded.lshape, expected.shape)
         np.testing.assert_array_equal(loaded.numpy(), expected)
         ht.MPI_WORLD.Barrier()
 
@@ -436,6 +440,9 @@ class TestZarrFormat(IOTestCase):
             self.assertEqual(count % chunk[0], 0)
             self.assertEqual(offset % chunk[0], 0)
         loaded = ht.load_zarr(self.ZARR_OUT_PATH, split=0)
+        _, lshape, _ = comm.chunk(data.shape, 0)
+        self.assertEqual(loaded.split, 0)
+        self.assertEqual(loaded.lshape, lshape)
         np.testing.assert_array_equal(loaded.numpy(), data.numpy())
 
     def test_load_zarr_arguments(self):

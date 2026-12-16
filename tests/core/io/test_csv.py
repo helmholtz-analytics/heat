@@ -88,9 +88,12 @@ class TestCSV(IOTestCase):
 
     def test_load_csv_split_1_skips_header_lines(self):
         """Column-wise loading starts after the header lines."""
+        expected = self.IRIS[9:].cpu().numpy()
         loaded = ht.load_csv(self.CSV_PATH, sep=";", header_lines=9, split=1)
+        _, lshape, _ = ht.MPI_WORLD.chunk(expected.shape, 1)
         self.assertEqual(loaded.split, 1)
-        np.testing.assert_array_equal(loaded.numpy(), self.IRIS[9:].cpu().numpy())
+        self.assertEqual(loaded.lshape, lshape)
+        np.testing.assert_array_equal(loaded.numpy(), expected)
 
     def test_load_csv_line_terminators_on_single_process(self):
         """The byte-range reader of ``split=0`` handles ``\\r\\n`` and bare ``\\r`` endings."""
@@ -103,6 +106,8 @@ class TestCSV(IOTestCase):
                 with open(path, "w", newline="") as handle:
                     handle.write(ending.join(lines) + ending)
                 loaded = ht.load_csv(path, header_lines=1, split=0, comm=ht.MPI_SELF)
+                self.assertEqual(loaded.split, 0)
+                self.assertEqual(loaded.lshape, expected.shape)
                 np.testing.assert_array_equal(loaded.numpy(), expected)
         ht.MPI_WORLD.Barrier()
 
@@ -117,7 +122,10 @@ class TestCSV(IOTestCase):
 
         path = os.path.join(folder, "keyword.csv")
         ht.save(ht.arange(3, split=0), path, comm=None)
-        np.testing.assert_array_equal(ht.load(path).numpy(), [[0], [1], [2]])
+        loaded = ht.load(path)
+        self.assertIsNone(loaded.split)
+        self.assertEqual(loaded.lshape, (3, 1))
+        np.testing.assert_array_equal(loaded.numpy(), [[0], [1], [2]])
         ht.MPI_WORLD.Barrier()
 
     def test_save_csv_header_lines_with_newline(self):
