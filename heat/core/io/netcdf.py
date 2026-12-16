@@ -18,7 +18,7 @@ from ..stride_tricks import sanitize_axis
 from ..types import datatype
 from ._registry import register_format, supports
 from .utils import (
-    propagate_failure,
+    collective_errors,
     sanitize_load_args,
     sanitize_save_args,
     serialized_writes,
@@ -220,216 +220,225 @@ def save_netcdf(
             "dimension_names must be list or tuple or string, not{}".format(type(dimension_names))
         )
 
-    def check_dimension_count(names: List[str]) -> None:
-        if len(names) != data.ndim:
-            raise ValueError(f"{len(names)} names given for {data.ndim} dimensions")
+    if (mode == "w" or names_were_list) and len(dimension_names) != data.ndim:
+        raise ValueError(f"{len(dimension_names)} names given for {data.ndim} dimensions")
 
-    if mode == "w" or names_were_list:
-        check_dimension_count(dimension_names)
-
-    def get_or_create_variable(handle: Any, names: List[str]) -> Any:
-        if variable in handle.variables:
-            return handle.variables[variable]
-        check_dimension_count(names)
-        for name, elements in zip(names, data.shape):
-            if name not in handle.dimensions:
-                handle.createDimension(name, elements if not is_unlimited else None)
-        return handle.createVariable(variable, data.dtype.char(), names, **kwargs)
-
-    failed = 0
-    excep: Optional[Exception] = None
     # chunk the data, if no split is set maximize parallel I/O and chunk first axis
     is_split = data.split is not None
     _, _, slices = data.comm.chunk(data.gshape, data.split if is_split else 0)
 
-    def __get_expanded_split(
-        shape: Tuple[int, ...], expanded_shape: Tuple[int, ...], split: Optional[int]
-    ) -> Optional[int]:
-        """
-        Returns the hypothetical split-axis of a dndarray of shape=shape and
-        split=split if it was expanded to expandedShape by adding empty dimensions.
-
-        Parameters
-        ----------
-        shape : tuple[int, ...]
-            Shape of a DNDarray.
-        expanded_shape : tuple[int, ...]
-            Shape of hypothetical expanded DNDarray.
-        split : int or None
-            Split axis of the DNDarray.
-
-        Returns
-        -------
-        int or None
-            The split axis in ``expanded_shape``.
-
-        Raises
-        ------
-        ValueError
-            If resulting shapes do not match.
-        """
-        if np.prod(shape) != np.prod(expanded_shape):
-            raise ValueError(f"Shapes {shape} and {expanded_shape} do not have the same size")
-        if np.prod(shape) == 1:  # size 1 array
-            return split
-        if len(shape) == len(expanded_shape):  # actually not expanded at all
-            return split
-        if split is None:  # not split at all
-            return None
-        # Get indices of non-empty dimensions and squeezed shapes
-        enumerated = [[i, v] for i, v in enumerate(shape) if v != 1]
-        ind_nonempty, sq_shape = list(zip(*enumerated))  # transpose
-        enumerated = [[i, v] for i, v in enumerate(expanded_shape) if v != 1]
-        ex_ind_nonempty, sq_ex = list(zip(*enumerated))  # transpose
-        if not sq_shape == sq_ex:
-            raise ValueError(f"Shapes {shape} and {expanded_shape} differ in non-empty dimensions")
-        if split in ind_nonempty:  # split along non-empty dimension
-            split_sq = ind_nonempty.index(split)  # split-axis in squeezed shape
-            return int(ex_ind_nonempty[split_sq])
-        # split along empty dimension: split doesnt matter, only one process contains data
-        # return the last empty dimension (in expanded shape) before (the first nonempty dimension after split)
-        # number of nonempty elems before split
-        ne_before_split = split - shape[:split].count(1)
-        ind_ne_after_split = ind_nonempty[
-            ne_before_split
-        ]  # index of (first nonempty element after split) in squeezed shape
-        return max(
-            i
-            for i, v in enumerate(expanded_shape[: max(ex_ind_nonempty[:ind_ne_after_split])])
-            if v == 1
-        )
-
-    def __merge_slices(
-        var: Any,
-        var_slices: NetCDFKey,
-        data: DNDarray,
-        data_slices: Optional[Tuple[slice, ...]] = None,
-    ) -> Tuple[Union[slice, np.ndarray], ...]:
-        """
-        Allows replacing:
-            ``var[var_slices][data_slices] = data``
-        (a `netcdf4.Variable.__getitem__` and a `numpy.ndarray.__setitem__` call)
-
-        with:
-            ``var[ __merge_slices(var, var_slices, data, data_slices) ] = data``
-        (a single `netcdf4.Variable.__setitem__` call).
-
-        This is necessary because performing the former would, in the ``__getitem__``, load the global dataset onto
-        every process in local ``np.ndarray``s. Then, the ``__setitem__`` would write the local `chunk` into the
-        ``np.ndarray``.
-
-        The latter allows the netcdf4 library to parallelize the write-operation by directly using the
-        `netcdf4.Variable.__setitem__` method.
-
-        Parameters
-        ----------
-        var : netCDF4.Variable
-            Variable to which data is to be saved.
-        var_slices : int, slice, Ellipsis, bool or Iterable[int or slice]
-            Keys to pass to the set-operator.
-        data : DNDarray
-            Data to be saved.
-        data_slices : tuple[slice, ...], optional
-            As returned by the ``data.comm.chunk`` method. Computed if not given.
-
-        Returns
-        -------
-        tuple[slice or numpy.ndarray, ...]
-            The keys that write the local chunk of ``data`` with a single
-            ``var.__setitem__`` call.
-        """
-        slices = data_slices
-        if slices is None:
-            _, _, slices = data.comm.chunk(data.gshape, data.split if is_split else 0)
-        start, count, stride, _ = nc.utils._StartCountStride(
-            elem=var_slices,
-            shape=var.shape,
-            dimensions=var.dimensions,
-            grp=var.group(),
-            datashape=data.shape,
-            put=True,
-        )
-        out_shape = nc._netCDF4._out_array_shape(count)
-        out_split = __get_expanded_split(data.shape, out_shape, data.split)
-
-        start, count, stride = start.T, count.T, stride.T  # transpose for iteration
-        stop = start + stride * count
-        new_slices: List[Union[slice, np.ndarray]] = []
-        for begin, end, step in zip(start, stop, stride):
-            if begin.size == 1:
-                begin, end, step = begin.item(), end.item(), step.item()
-                new_slices.append(slice(begin, end, step))
-            else:
-                begin, end, step = begin.flatten(), end.flatten(), step.flatten()
-                new_slices.append(
-                    np.r_[
-                        tuple(
-                            slice(b.item(), e.item(), s.item()) for b, e, s in zip(begin, end, step)
-                        )
-                    ]
-                )
-        if out_split is not None and data.split is not None:  # add split-slice
-            split_slice = new_slices[out_split]
-            if isinstance(split_slice, slice):
-                start, stop, step = split_slice.start, split_slice.stop, split_slice.step
-                sliced = range(start, stop, step)[slices[data.split]]
-                new_slices[out_split] = slice(
-                    None if sliced.start < 0 else sliced.start,
-                    None if sliced.stop < 0 else sliced.stop,
-                    sliced.step,
-                )
-                # new_slices[out_split] = sliced
-            elif isinstance(split_slice, np.ndarray):
-                new_slices[out_split] = split_slice[slices[data.split]]
-            else:
-                new_slices[out_split] = np.r_[split_slice][slices[data.split]]
-        return tuple(new_slices)
-
     # attempt to perform parallel I/O if possible
     if netcdf_has_parallel():
-        try:
+        with collective_errors(data.comm):
             with nc.Dataset(path, mode, parallel=True, comm=data.comm.handle) as handle:
-                var = get_or_create_variable(handle, dimension_names)
-                merged_slices = __merge_slices(var, file_slices, data)
+                var = _get_or_create_variable(
+                    handle, data, variable, dimension_names, is_unlimited, **kwargs
+                )
+                merged_slices = _merge_slices(var, file_slices, data, slices)
+                local = data.larray.cpu() if is_split else data.larray[slices].cpu()
                 try:
-                    var[merged_slices] = (
-                        data.larray.cpu() if is_split else data.larray[slices].cpu()
-                    )
+                    var[merged_slices] = local
                 except RuntimeError:
                     var.set_collective(True)
-                    var[merged_slices] = (
-                        data.larray.cpu() if is_split else data.larray[slices].cpu()
-                    )
-        except Exception as e:
-            failed = data.comm.rank + 1
-            excep = e
-        propagate_failure(data.comm, failed, excep)
+                    var[merged_slices] = local
 
-    # otherwise the writes have to be serialized: rank 0 creates the file and writes
-    # its own chunk, then hands a token around the ring
+    # otherwise the writes have to be serialized: rank 0 creates the file and writes its own
+    # chunk, then hands a token around the ring; unsplit data is written by rank 0 alone
     else:
         warn_serial_io("netCDF4")
-
-        def write_root() -> None:
-            with nc.Dataset(path, mode) as handle:
-                var = get_or_create_variable(handle, dimension_names)
-                var.set_collective(False)  # not possible with non-parallel netcdf
-                if is_split:
-                    var[__merge_slices(var, file_slices, data)] = data.larray.cpu()
-                else:
-                    var[file_slices] = data.larray.cpu()
-
-        def write_other() -> None:
-            with nc.Dataset(path, "r+") as handle:
-                var = handle.variables[variable]
-                var.set_collective(False)  # not possible with non-parallel netcdf
-                var[__merge_slices(var, file_slices, data)] = data.larray.cpu()
-
+        rank = data.comm.rank
         with serialized_writes(data.comm) as write:
-            if write and data.comm.rank == 0:
-                write_root()
-            elif write and is_split:
-                write_other()
+            if write and (rank == 0 or is_split):
+                with nc.Dataset(path, mode if rank == 0 else "r+") as handle:
+                    var = _get_or_create_variable(
+                        handle, data, variable, dimension_names, is_unlimited, **kwargs
+                    )
+                    var.set_collective(False)  # not possible with non-parallel netcdf
+                    key = _merge_slices(var, file_slices, data, slices) if is_split else file_slices
+                    var[key] = data.larray.cpu()
+
+
+def _get_or_create_variable(
+    handle: Any,
+    data: DNDarray,
+    variable: str,
+    dimension_names: List[str],
+    is_unlimited: bool,
+    **kwargs: Any,
+) -> Any:
+    """
+    Returns the variable ``variable`` of ``handle``, creating it and its dimensions if needed.
+
+    Parameters
+    ----------
+    handle : netCDF4.Dataset
+        The open file.
+    data : DNDarray
+        The data to be saved, determines the shape and data type of a new variable.
+    variable : str
+        Name of the variable.
+    dimension_names : List[str]
+        Names of the dimensions of a new variable, one per axis of ``data``.
+    is_unlimited : bool
+        Whether newly created dimensions are unlimited.
+    **kwargs : Any
+        Additional arguments passed to :meth:`netCDF4.Dataset.createVariable`.
+
+    Raises
+    ------
+    ValueError
+        If the variable has to be created and the number of dimension names does not
+        match the number of dimensions of ``data``.
+    """
+    if variable in handle.variables:
+        return handle.variables[variable]
+    if len(dimension_names) != data.ndim:
+        raise ValueError(f"{len(dimension_names)} names given for {data.ndim} dimensions")
+    for name, elements in zip(dimension_names, data.shape):
+        if name not in handle.dimensions:
+            handle.createDimension(name, None if is_unlimited else elements)
+    return handle.createVariable(variable, data.dtype.char(), dimension_names, **kwargs)
+
+
+def _get_expanded_split(
+    shape: Tuple[int, ...], expanded_shape: Tuple[int, ...], split: Optional[int]
+) -> Optional[int]:
+    """
+    Returns the hypothetical split-axis of a dndarray of shape=shape and
+    split=split if it was expanded to expandedShape by adding empty dimensions.
+
+    Parameters
+    ----------
+    shape : tuple[int, ...]
+        Shape of a DNDarray.
+    expanded_shape : tuple[int, ...]
+        Shape of hypothetical expanded DNDarray.
+    split : int or None
+        Split axis of the DNDarray.
+
+    Returns
+    -------
+    int or None
+        The split axis in ``expanded_shape``.
+
+    Raises
+    ------
+    ValueError
+        If resulting shapes do not match.
+    """
+    if np.prod(shape) != np.prod(expanded_shape):
+        raise ValueError(f"Shapes {shape} and {expanded_shape} do not have the same size")
+    if np.prod(shape) == 1:  # size 1 array
+        return split
+    if len(shape) == len(expanded_shape):  # actually not expanded at all
+        return split
+    if split is None:  # not split at all
+        return None
+    # Get indices of non-empty dimensions and squeezed shapes
+    enumerated = [[i, v] for i, v in enumerate(shape) if v != 1]
+    ind_nonempty, sq_shape = list(zip(*enumerated))  # transpose
+    enumerated = [[i, v] for i, v in enumerate(expanded_shape) if v != 1]
+    ex_ind_nonempty, sq_ex = list(zip(*enumerated))  # transpose
+    if not sq_shape == sq_ex:
+        raise ValueError(f"Shapes {shape} and {expanded_shape} differ in non-empty dimensions")
+    if split in ind_nonempty:  # split along non-empty dimension
+        split_sq = ind_nonempty.index(split)  # split-axis in squeezed shape
+        return int(ex_ind_nonempty[split_sq])
+    # split along empty dimension: split doesnt matter, only one process contains data
+    # return the last empty dimension (in expanded shape) before (the first nonempty dimension after split)
+    # number of nonempty elems before split
+    ne_before_split = split - shape[:split].count(1)
+    ind_ne_after_split = ind_nonempty[
+        ne_before_split
+    ]  # index of (first nonempty element after split) in squeezed shape
+    return max(
+        i
+        for i, v in enumerate(expanded_shape[: max(ex_ind_nonempty[:ind_ne_after_split])])
+        if v == 1
+    )
+
+
+def _merge_slices(
+    var: Any,
+    var_slices: NetCDFKey,
+    data: DNDarray,
+    data_slices: Tuple[slice, ...],
+) -> Tuple[Union[slice, np.ndarray], ...]:
+    """
+    Allows replacing:
+        ``var[var_slices][data_slices] = data``
+    (a `netcdf4.Variable.__getitem__` and a `numpy.ndarray.__setitem__` call)
+
+    with:
+        ``var[_merge_slices(var, var_slices, data, data_slices)] = data``
+    (a single `netcdf4.Variable.__setitem__` call).
+
+    This is necessary because performing the former would, in the ``__getitem__``, load the global dataset onto
+    every process in local ``np.ndarray``s. Then, the ``__setitem__`` would write the local `chunk` into the
+    ``np.ndarray``.
+
+    The latter allows the netcdf4 library to parallelize the write-operation by directly using the
+    `netcdf4.Variable.__setitem__` method.
+
+    Parameters
+    ----------
+    var : netCDF4.Variable
+        Variable to which data is to be saved.
+    var_slices : int, slice, Ellipsis, bool or Iterable[int or slice]
+        Keys to pass to the set-operator.
+    data : DNDarray
+        Data to be saved.
+    data_slices : tuple[slice, ...]
+        The local chunk of ``data``, as returned by ``data.comm.chunk``.
+
+    Returns
+    -------
+    tuple[slice or numpy.ndarray, ...]
+        The keys that write the local chunk of ``data`` with a single
+        ``var.__setitem__`` call.
+    """
+    nc = require_dependency("netCDF4")
+    start, count, stride, _ = nc.utils._StartCountStride(
+        elem=var_slices,
+        shape=var.shape,
+        dimensions=var.dimensions,
+        grp=var.group(),
+        datashape=data.shape,
+        put=True,
+    )
+    out_shape = nc._netCDF4._out_array_shape(count)
+    out_split = _get_expanded_split(data.shape, out_shape, data.split)
+
+    start, count, stride = start.T, count.T, stride.T  # transpose for iteration
+    stop = start + stride * count
+    new_slices: List[Union[slice, np.ndarray]] = []
+    for begin, end, step in zip(start, stop, stride):
+        if begin.size == 1:
+            begin, end, step = begin.item(), end.item(), step.item()
+            new_slices.append(slice(begin, end, step))
+        else:
+            begin, end, step = begin.flatten(), end.flatten(), step.flatten()
+            new_slices.append(
+                np.r_[
+                    tuple(slice(b.item(), e.item(), s.item()) for b, e, s in zip(begin, end, step))
+                ]
+            )
+    if out_split is not None and data.split is not None:  # add split-slice
+        split_slice = new_slices[out_split]
+        if isinstance(split_slice, slice):
+            start, stop, step = split_slice.start, split_slice.stop, split_slice.step
+            sliced = range(start, stop, step)[data_slices[data.split]]
+            new_slices[out_split] = slice(
+                None if sliced.start < 0 else sliced.start,
+                None if sliced.stop < 0 else sliced.stop,
+                sliced.step,
+            )
+            # new_slices[out_split] = sliced
+        elif isinstance(split_slice, np.ndarray):
+            new_slices[out_split] = split_slice[data_slices[data.split]]
+        else:
+            new_slices[out_split] = np.r_[split_slice][data_slices[data.split]]
+    return tuple(new_slices)
 
 
 register_format(

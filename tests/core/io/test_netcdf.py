@@ -204,6 +204,32 @@ class TestNetCDF(IOTestCase):
                 file_slices=(slice(None), 0, slice(None)),
             )
 
+    def test_save_netcdf_more_processes_than_rows(self):
+        """Ranks with empty shards take part in the serialized write without writing."""
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "data.nc")
+        expected = np.arange(6, dtype=np.float32).reshape((2, 3))
+        for split in (None, 0, 1):
+            with self.subTest(split=split):
+                ht.save_netcdf(ht.array(expected, split=split), path, self.NETCDF_VARIABLE)
+                loaded = ht.load_netcdf(path, self.NETCDF_VARIABLE, split=split)
+                _, lshape, _ = ht.MPI_WORLD.chunk(expected.shape, split)
+                self.assertEqual(loaded.split, split)
+                self.assertEqual(loaded.lshape, lshape)
+                np.testing.assert_array_equal(loaded.numpy(), expected)
+                # every rank must close the file before the next iteration truncates it
+                ht.MPI_WORLD.Barrier()
+
+    def test_save_netcdf_failure_raises_on_every_rank(self):
+        """A failure to open the file on rank 0 raises on every rank."""
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "missing", "data.nc")
+        for split in (None, 0):
+            with self.subTest(split=split):
+                with self.assertRaises(OSError):
+                    ht.save_netcdf(ht.arange(4, split=split), path, self.NETCDF_VARIABLE)
+        ht.MPI_WORLD.Barrier()
+
     def test_save_netcdf_exception(self):
         # netcdf support is optional
 
