@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import warnings
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Sequence, Tuple, Type, Union
+from typing import Any, Callable, Optional, Sequence, Type, Union
 
 import numpy as np
 import torch
@@ -20,10 +20,11 @@ from ..stride_tricks import sanitize_axis
 from ..types import datatype
 from ._registry import register_format, supports
 from .utils import (
+    collective_errors,
+    compose_slices,
     sanitize_load_args,
     sanitize_save_args,
     serialized_writes,
-    size_from_slice,
     warn_serial_io,
 )
 
@@ -182,51 +183,30 @@ def load_hdf5(
     if not isinstance(dataset, str):
         raise TypeError(f"dataset must be str, not {type(dataset)}")
 
-    # actually load the data from the HDF5 file
     with h5py.File(path, "r") as handle:
         data = handle[dataset]
-        gshape = data.shape
-        new_gshape: Tuple[int, ...] = tuple()
-        offsets = [0] * len(gshape)
         dtype = types.canonical_heat_type(data.dtype if dtype is None else dtype)
-        if slices is not None:
-            for i in range(len(gshape)):
-                s = slices[i] if i < len(slices) else None
-                if s is not None:
-                    if s.step is not None and s.step != 1:
-                        raise ValueError("Slices with step != 1 are not supported")
-                    new_axis_size, offset = size_from_slice(gshape[i], s)
-                    new_gshape += (new_axis_size,)
-                    offsets[i] = offset
-                else:
-                    new_gshape += (gshape[i],)
-                    offsets[i] = 0
-
-            gshape = new_gshape
-
-        dims = len(gshape)
+        requested = [] if slices is None else list(slices)[: data.ndim]
+        user_slices = [slice(None) if s is None else s for s in requested]
+        user_slices.extend(slice(None) for _ in range(data.ndim - len(user_slices)))
+        if any(s.step not in (None, 1) for s in user_slices):
+            raise ValueError("Slices with step != 1 are not supported")
+        gshape = tuple(len(range(*s.indices(n))) for s, n in zip(user_slices, data.shape))
         split = sanitize_axis(gshape, split)
-        _, _, indices = comm.chunk(gshape, split)
-
-        if slices is not None:
-            new_indices: Tuple[slice, ...] = tuple()
-            for offset, index in zip(offsets, indices):
-                new_indices += (slice(index.start + offset, index.stop + offset),)
-            indices = new_indices
-
-        balanced = True
-        if split is None:
-            data = torch.tensor(data[indices], dtype=dtype.torch_type(), device=device.torch_device)
-        elif indices[split].stop > indices[split].start:
-            data = torch.tensor(data[indices], dtype=dtype.torch_type(), device=device.torch_device)
+        _, local_shape, local_slices = comm.chunk(gshape, split)
+        if 0 in local_shape:
+            larray = torch.empty(local_shape, dtype=dtype.torch_type(), device=device.torch_device)
         else:
-            warnings.warn("More MPI ranks are used then the length of splitting dimension!")
-            slice1 = tuple(slice(0, gshape[i]) if i != split else slice(0, 1) for i in range(dims))
-            slice2 = tuple(slice(0, gshape[i]) if i != split else slice(0, 0) for i in range(dims))
-            data = torch.tensor(data[slice1], dtype=dtype.torch_type(), device=device.torch_device)
-            data = data[slice2]
+            # read only the local region of the requested slices from disk
+            read_slices = tuple(
+                compose_slices(user_slice, local_slice, length)
+                for user_slice, local_slice, length in zip(user_slices, local_slices, data.shape)
+            )
+            larray = torch.tensor(
+                data[read_slices], dtype=dtype.torch_type(), device=device.torch_device
+            )
 
-        return DNDarray(data, gshape, dtype, split, device, comm, balanced)
+    return DNDarray(larray, gshape, dtype, split, device, comm, balanced=True)
 
 
 def save_hdf5(
@@ -241,7 +221,8 @@ def save_hdf5(
     Saves ``data`` to an HDF5 file.
 
     Uses parallel I/O if h5py was built with MPI support. Otherwise the processes write
-    split data one after another, and rank 0 alone writes data that is not split.
+    split data one after another, and rank 0 alone writes data that is not split. The
+    call is collective: a failure on any process raises on every process.
 
     Parameters
     ----------
@@ -298,31 +279,26 @@ def save_hdf5(
             dset = handle.create_dataset(dataset, data.shape, dtype=dtype_name, **kwargs)
             dset[slices] = data.larray.cpu() if is_split else data.larray[slices].cpu()
 
-    # otherwise the writes have to be serialized: rank 0 creates the file and writes
-    # its own chunk, then hands a token around the ring; unsplit data skips the ring
+    # otherwise the writes have to be serialized: rank 0 creates the file and writes its own
+    # chunk, then hands a token around the ring; unsplit data is written by rank 0 alone
     else:
         warn_serial_io("h5py")
-
-        def write_root() -> None:
-            with h5py.File(path, mode) as handle:
-                dset = handle.create_dataset(dataset, data.shape, dtype=dtype_name, **kwargs)
-                if is_split:
-                    dset[slices] = data.larray.cpu()
-                else:
-                    dset[...] = data.larray.cpu()
-
-        def write_other() -> None:
-            with h5py.File(path, "r+") as handle:
-                handle[dataset][slices] = data.larray.cpu()
-
+        rank = data.comm.rank
         if is_split:
             with serialized_writes(data.comm) as write:
-                if write and data.comm.rank == 0:
-                    write_root()
-                elif write:
-                    write_other()
-        elif data.comm.rank == 0:
-            write_root()
+                if write:
+                    with h5py.File(path, mode if rank == 0 else "r+") as handle:
+                        if rank == 0:
+                            handle.create_dataset(dataset, data.shape, dtype=dtype_name, **kwargs)
+                        handle[dataset][slices] = data.larray.cpu()
+        else:
+            with collective_errors(data.comm):
+                if rank == 0:
+                    with h5py.File(path, mode) as handle:
+                        dset = handle.create_dataset(
+                            dataset, data.shape, dtype=dtype_name, **kwargs
+                        )
+                        dset[...] = data.larray.cpu()
 
 
 def load_multiple_hdf5(
@@ -339,6 +315,8 @@ def load_multiple_hdf5(
     The arrays from the different files are concatenated along axis 0, which is also the
     split axis of the result, so all files must agree on every other axis. The files are
     concatenated in the order given by ``sorting_func``, or in sorted order by default.
+    Extensions are matched case-insensitively. Every process reads only the files that
+    overlap its own rows; processes beyond the number of rows hold empty shards.
 
     Parameters
     ----------
@@ -399,9 +377,7 @@ def load_multiple_hdf5(
     device = devices.sanitize_device(device)
     comm = sanitize_comm(comm)
 
-    files: list[Path] = list(
-        filter(lambda x: x.suffix == ".h5" or x.suffix == ".hdf5", Path(folder).iterdir())
-    )
+    files = [file for file in Path(folder).iterdir() if file.suffix.lower() in EXTENSIONS]
     files = sorted(files) if sorting_func is None else sorting_func(files)
 
     if len(files) == 0:
@@ -431,49 +407,20 @@ def load_multiple_hdf5(
     gshape_arr[0] = shapes_arr[:, 0].sum()
     gshape = tuple(int(n) for n in gshape_arr)
 
-    ranges: list[tuple[int, int]] = list()
-
-    n = 0
-    for i, shape in enumerate(shapes):
-        rows = shape[0]
-        ranges.append((n, n + rows))
-        n += rows
-
-    def find_file_ids_for_range(rslice: slice) -> list[int]:
-        files = list()
-        for i, (start, end) in enumerate(ranges):
-            if start <= rslice.start and rslice.start < end:
-                files.append(i)
-            elif start < rslice.stop and rslice.stop <= end:
-                files.append(i)
-            elif rslice.start <= start and end <= rslice.stop:
-                files.append(i)
-        return files
-
-    _, _, slices = comm.chunk(gshape, split=0)
-    local_slice: slice = slices[0]  # global row slice of local rank
-
-    local_h5_file_ids: list[int] = find_file_ids_for_range(local_slice)
-
+    # global row range [offsets[i], offsets[i + 1]) of every file, intersected with the
+    # local row range; a process without rows reads nothing
+    offsets = np.concatenate(([0], np.cumsum(shapes_arr[:, 0])))
     data: DNDarray = factories.empty(gshape, dtype=dtype, split=0, device=device, comm=comm)
-
-    n = 0
-    start_h5_index = local_slice.start - shapes_arr[: local_h5_file_ids[0], 0].sum()
-    max_n: int = data.larray.shape[0]
-    for i, idx in enumerate(local_h5_file_ids):
-        if i == 0:
-            start_index = start_h5_index
-        else:
-            start_index = 0
-        rows = shapes[idx][0] - start_index
-
-        diff = n + rows - min(n + rows, max_n)  # amount of overshoot
-
-        with h5py.File(files[idx], "r") as handle:
-            data.larray[n : (n + rows - diff)] = torch.from_numpy(
-                handle[dataset][start_index : (start_index + rows - diff)]
-            )
-        n += rows - diff
+    _, _, local_slices = comm.chunk(gshape, split=0)
+    start, stop = local_slices[0].start, local_slices[0].stop
+    with collective_errors(comm):
+        for file, file_start, file_stop in zip(files, offsets[:-1], offsets[1:]):
+            begin, end = max(start, file_start), min(stop, file_stop)
+            if begin < end:
+                with h5py.File(file, "r") as handle:
+                    data.larray[begin - start : end - start] = torch.from_numpy(
+                        handle[dataset][begin - file_start : end - file_start]
+                    )
     return data
 
 

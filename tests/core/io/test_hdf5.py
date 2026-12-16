@@ -127,6 +127,33 @@ class TestHDF5(IOTestCase):
                         np.testing.assert_array_equal(handle[self.HDF5_DATASET][...], expected)
                     comm.Barrier()
 
+    def test_serial_save_hdf5_failure_raises_on_every_rank(self):
+        """Unsplit data is written by rank 0 alone, but its failure raises everywhere."""
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "missing", "data.h5")
+        with mock.patch.object(hdf5, "hdf5_has_mpi", return_value=False):
+            for split in (None, 0):
+                with self.subTest(split=split):
+                    with self.assertRaises(OSError):
+                        ht.save_hdf5(ht.arange(4, split=split), path, self.HDF5_DATASET)
+        ht.MPI_WORLD.Barrier()
+
+    def test_hdf5_more_processes_than_rows(self):
+        """Empty shards are written and read without touching the file."""
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "data.h5")
+        expected = np.arange(6, dtype=np.float32).reshape((2, 3))
+        ht.save_hdf5(ht.array(expected, split=0), path, self.HDF5_DATASET)
+        for split, slices in ((0, None), (1, None), (0, [slice(1, 2)]), (None, [slice(1, 2)])):
+            with self.subTest(split=split, slices=slices):
+                loaded = ht.load_hdf5(path, self.HDF5_DATASET, split=split, slices=slices)
+                local = expected if slices is None else expected[tuple(slices)]
+                _, lshape, _ = ht.MPI_WORLD.chunk(local.shape, split)
+                self.assertEqual(loaded.split, split)
+                self.assertEqual(loaded.lshape, lshape)
+                np.testing.assert_array_equal(loaded.numpy(), local)
+        ht.MPI_WORLD.Barrier()
+
     def test_hdf5_path_without_extension(self):
         """The direct HDF5 API does not require an HDF5 file extension."""
         folder, tmpdir = self.get_tmpdir()
@@ -263,6 +290,25 @@ class TestHDF5(IOTestCase):
             for n, chunk in enumerate(np.split(data, sections)):
                 with h5py.File(folder / f"data_{n}.h5", "w") as handle:
                     handle[self.HDF5_MULTIPLE_DATASET] = chunk
+        comm.Barrier()
+
+    def test_load_multiple_hdf5_more_processes_than_rows(self):
+        """Ranks without rows get empty shards; extensions match case-insensitively."""
+        comm = ht.MPI_WORLD
+        folder, tmpdir = self.get_tmpdir()
+        data = np.arange(6, dtype=np.float32).reshape((2, 3))
+        if comm.rank == 0:
+            for name, chunk in zip(("a.H5", "b.Hdf5"), data):
+                with h5py.File(os.path.join(folder, name), "w") as handle:
+                    handle[self.HDF5_MULTIPLE_DATASET] = chunk[np.newaxis]
+            with h5py.File(os.path.join(folder, "c.txt"), "w") as handle:
+                handle[self.HDF5_MULTIPLE_DATASET] = data
+        comm.Barrier()
+        loaded = ht.io.load_multiple_hdf5(folder, self.HDF5_MULTIPLE_DATASET, dtype=ht.float32)
+        _, lshape, _ = comm.chunk(data.shape, 0)
+        self.assertEqual(loaded.split, 0)
+        self.assertEqual(loaded.lshape, lshape)
+        np.testing.assert_array_equal(loaded.numpy(), data)
         comm.Barrier()
 
     def test_load_multiple_hdf5_comm_device(self):
