@@ -4,6 +4,7 @@ Module implementing decomposition techniques, such as PCA.
 
 import heat as ht
 from typing import Optional, Tuple, Union
+from ..core._config import require_dependency
 from ..core.linalg.svdtools import _isvd
 
 try:
@@ -373,13 +374,10 @@ class IncrementalPCA(ht.TransformMixin, ht.BaseEstimator):
             If the file format is not HDF5.
             If `chunk_size` is larger than the number of rows in the dataset.
             If the number of columns is smaller than the number of processes.
+        RuntimeError
+            If h5py is not available.
         """
-        if not ht.io.supports("hdf5"):
-            raise RuntimeError(
-                "Computing IncrementalPCA from an HDF5 file requires HDF5 support, which is not available. Please install heat with HDF5 support."
-            )
-        # imported lazily so that `import heat` does not pull in h5py
-        import h5py
+        h5py = require_dependency("h5py")
 
         if path.endswith(".h5"):
             with h5py.File(path, "r") as f:

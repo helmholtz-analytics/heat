@@ -13,7 +13,7 @@ from typing import Callable, List, Iterator, Union
 
 from ...core.communication import MPICommunication
 from ...core.communication import MPI_WORLD
-import heat as ht
+from ...core._config import require_dependency
 
 __all__ = ["PartialH5Dataset", "PartialH5DataLoaderIter"]
 
@@ -84,12 +84,7 @@ class PartialH5Dataset(torch_data.Dataset):
         initial_load: int = 7000,
         load_length: int = 1000,
     ):  # noqa: D107
-        if not ht.io.supports("hdf5"):
-            raise RuntimeError(
-                "Computing IncrementalPCA from an HDF5 file requires HDF5 support, which is not available. Please install heat with HDF5 support."
-            )
-
-        import h5py
+        h5py = require_dependency("h5py")
 
         super(PartialH5Dataset, self).__init__()
         self.ishuffle = False
