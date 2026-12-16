@@ -154,6 +154,23 @@ class TestHDF5(IOTestCase):
                 np.testing.assert_array_equal(loaded.numpy(), local)
         ht.MPI_WORLD.Barrier()
 
+    def test_load_hdf5_rejects_more_slices_than_dimensions(self):
+        with self.assertRaisesRegex(ValueError, "more arguments than the length"):
+            ht.load_hdf5(self.HDF5_PATH, self.HDF5_DATASET, slices=[slice(None)] * 3)
+
+    def test_load_hdf5_failure_on_one_rank_raises_on_every_rank(self):
+        """A rank that cannot open the file must not leave the others waiting."""
+        comm = ht.MPI_WORLD
+        fail = mock.patch.object(h5py, "File", side_effect=OSError("cannot open on last rank"))
+        if comm.rank == comm.size - 1:
+            fail.start()
+        try:
+            with self.assertRaisesRegex(OSError, "cannot open on last rank"):
+                ht.load_hdf5(self.HDF5_PATH, self.HDF5_DATASET, split=0)
+        finally:
+            if comm.rank == comm.size - 1:
+                fail.stop()
+
     def test_hdf5_path_without_extension(self):
         """The direct HDF5 API does not require an HDF5 file extension."""
         folder, tmpdir = self.get_tmpdir()

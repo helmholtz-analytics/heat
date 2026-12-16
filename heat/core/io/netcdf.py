@@ -97,6 +97,10 @@ def load_netcdf(
     ------
     TypeError
         If any of the input parameters are not of correct type.
+    OSError
+        If the file cannot be read, on every process.
+    IndexError
+        If the variable does not exist, on every process.
 
     See Also
     --------
@@ -127,23 +131,22 @@ def load_netcdf(
     # infer the canonical heat datatype
     dtype = types.canonical_heat_type(dtype)
 
-    # actually load the data
-    with nc.Dataset(path, "r", parallel=netcdf_has_parallel(), comm=comm.handle) as handle:
-        data = handle[variable]
+    with collective_errors(comm):
+        with nc.Dataset(path, "r", parallel=netcdf_has_parallel(), comm=comm.handle) as handle:
+            data = handle[variable]
+            gshape = tuple(data.shape)
+            split = sanitize_axis(gshape, split)
+            _, local_shape, indices = comm.chunk(gshape, split)
+            if split is None or local_shape[split] > 0:
+                larray = torch.tensor(
+                    data[indices], dtype=dtype.torch_type(), device=device.torch_device
+                )
+            else:
+                larray = torch.empty(
+                    local_shape, dtype=dtype.torch_type(), device=device.torch_device
+                )
 
-        # prepare meta information
-        gshape = tuple(data.shape)
-        split = sanitize_axis(gshape, split)
-
-        # chunk up the data portion
-        _, local_shape, indices = comm.chunk(gshape, split)
-        balanced = True
-        if split is None or local_shape[split] > 0:
-            data = torch.tensor(data[indices], dtype=dtype.torch_type(), device=device.torch_device)
-        else:
-            data = torch.empty(local_shape, dtype=dtype.torch_type(), device=device.torch_device)
-
-        return DNDarray(data, gshape, dtype, split, device, comm, balanced)
+    return DNDarray(larray, gshape, dtype, split, device, comm, balanced=True)
 
 
 def save_netcdf(
@@ -194,6 +197,8 @@ def save_netcdf(
     ValueError
         If the access mode is not understood or
         the number of dimension names does not match the number of dimensions.
+    OSError
+        If the file cannot be written, on every process.
 
     See Also
     --------
@@ -225,7 +230,8 @@ def save_netcdf(
 
     # chunk the data, if no split is set maximize parallel I/O and chunk first axis
     is_split = data.split is not None
-    _, _, slices = data.comm.chunk(data.gshape, data.split if is_split else 0)
+    axis = 0 if data.split is None else data.split
+    _, _, slices = data.comm.chunk(data.gshape, axis)
 
     # attempt to perform parallel I/O if possible
     if netcdf_has_parallel():
@@ -234,8 +240,8 @@ def save_netcdf(
                 var = _get_or_create_variable(
                     handle, data, variable, dimension_names, is_unlimited, **kwargs
                 )
-                merged_slices = _merge_slices(var, file_slices, data, slices)
-                local = data.larray.cpu() if is_split else data.larray[slices].cpu()
+                merged_slices = _merge_slices(var, file_slices, data, slices, axis)
+                local = (data.larray if is_split else data.larray[slices]).cpu().numpy()
                 try:
                     var[merged_slices] = local
                 except RuntimeError:
@@ -254,8 +260,12 @@ def save_netcdf(
                         handle, data, variable, dimension_names, is_unlimited, **kwargs
                     )
                     var.set_collective(False)  # not possible with non-parallel netcdf
-                    key = _merge_slices(var, file_slices, data, slices) if is_split else file_slices
-                    var[key] = data.larray.cpu()
+                    key = (
+                        _merge_slices(var, file_slices, data, slices, axis)
+                        if is_split
+                        else file_slices
+                    )
+                    var[key] = data.larray.cpu().numpy()
 
 
 def _get_or_create_variable(
@@ -363,6 +373,7 @@ def _merge_slices(
     var_slices: NetCDFKey,
     data: DNDarray,
     data_slices: Tuple[slice, ...],
+    axis: int,
 ) -> Tuple[Union[slice, np.ndarray], ...]:
     """
     Allows replacing:
@@ -390,6 +401,9 @@ def _merge_slices(
         Data to be saved.
     data_slices : tuple[slice, ...]
         The local chunk of ``data``, as returned by ``data.comm.chunk``.
+    axis : int
+        The axis of ``data`` along which ``data_slices`` selects the local chunk: the split
+        axis of split data, 0 for unsplit data written in parallel.
 
     Returns
     -------
@@ -407,7 +421,7 @@ def _merge_slices(
         put=True,
     )
     out_shape = nc._netCDF4._out_array_shape(count)
-    out_split = _get_expanded_split(data.shape, out_shape, data.split)
+    out_split = _get_expanded_split(data.shape, out_shape, axis)
 
     start, count, stride = start.T, count.T, stride.T  # transpose for iteration
     stop = start + stride * count
@@ -423,11 +437,11 @@ def _merge_slices(
                     tuple(slice(b.item(), e.item(), s.item()) for b, e, s in zip(begin, end, step))
                 ]
             )
-    if out_split is not None and data.split is not None:  # add split-slice
+    if out_split is not None:  # add split-slice
         split_slice = new_slices[out_split]
         if isinstance(split_slice, slice):
             start, stop, step = split_slice.start, split_slice.stop, split_slice.step
-            sliced = range(start, stop, step)[data_slices[data.split]]
+            sliced = range(start, stop, step)[data_slices[axis]]
             new_slices[out_split] = slice(
                 None if sliced.start < 0 else sliced.start,
                 None if sliced.stop < 0 else sliced.stop,
@@ -435,9 +449,9 @@ def _merge_slices(
             )
             # new_slices[out_split] = sliced
         elif isinstance(split_slice, np.ndarray):
-            new_slices[out_split] = split_slice[data_slices[data.split]]
+            new_slices[out_split] = split_slice[data_slices[axis]]
         else:
-            new_slices[out_split] = np.r_[split_slice][data_slices[data.split]]
+            new_slices[out_split] = np.r_[split_slice][data_slices[axis]]
     return tuple(new_slices)
 
 

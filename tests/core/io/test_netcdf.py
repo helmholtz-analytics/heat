@@ -9,11 +9,13 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Iterable
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
 import heat as ht
+from heat.core.io import netcdf
 
 from ._base import IOTestCase
 
@@ -229,6 +231,44 @@ class TestNetCDF(IOTestCase):
                 with self.assertRaises(OSError):
                     ht.save_netcdf(ht.arange(4, split=split), path, self.NETCDF_VARIABLE)
         ht.MPI_WORLD.Barrier()
+
+    def test_load_netcdf_failure_on_one_rank_raises_on_every_rank(self):
+        """A rank that cannot open the file must not leave the others waiting."""
+        comm = ht.MPI_WORLD
+        fail = patch.object(nc, "Dataset", side_effect=OSError("cannot open on last rank"))
+        if comm.rank == comm.size - 1:
+            fail.start()
+        try:
+            with self.assertRaisesRegex(OSError, "cannot open on last rank"):
+                ht.load_netcdf(self.NETCDF_PATH, self.NETCDF_VARIABLE, split=0)
+        finally:
+            if comm.rank == comm.size - 1:
+                fail.stop()
+
+    def test_merge_slices_selects_local_chunk_of_unsplit_data(self):
+        """Unsplit data written in parallel is chunked along axis 0, matching its key."""
+        comm = ht.MPI_WORLD
+        folder, tmpdir = self.get_tmpdir()
+        path = os.path.join(folder, "data.nc")
+        ht.save_netcdf(ht.zeros((8, 3)), path, "flat")
+        ht.save_netcdf(ht.zeros((2, 6, 3)), path, "stacked", mode="a")
+        data = ht.zeros((6, 3))
+        _, _, local_slices = comm.chunk(data.shape, 0)
+        cases = (
+            ("flat", slice(2, 8)),
+            ("flat", (slice(1, 7), slice(None))),
+            ("flat", slice(7, 1, -1)),
+            ("stacked", (1, slice(None), slice(None))),
+        )
+        with nc.Dataset(path, "r") as handle:
+            for variable, file_slices in cases:
+                with self.subTest(variable=variable, file_slices=file_slices):
+                    var = handle[variable]
+                    key = netcdf._merge_slices(var, file_slices, data, local_slices, 0)
+                    reference = np.arange(np.prod(var.shape)).reshape(var.shape)
+                    expected = reference[file_slices][local_slices]
+                    np.testing.assert_array_equal(reference[key].reshape(expected.shape), expected)
+        comm.Barrier()
 
     def test_save_netcdf_exception(self):
         # netcdf support is optional

@@ -49,6 +49,21 @@ class TestZarr(TestCase):
         self.assertIsNone(loaded.split)
         self.assertTrue(np.array_equal(loaded.numpy(), self.data))
 
+    def test_failure_on_one_rank_raises_on_every_rank(self):
+        """A rank that cannot open the store must not leave the others waiting."""
+        import zarr
+
+        comm = ht.MPI_WORLD
+        fail = patch.object(zarr, "open_array", side_effect=OSError("cannot open on last rank"))
+        if comm.rank == comm.size - 1:
+            fail.start()
+        try:
+            with self.assertRaisesRegex(OSError, "cannot open on last rank"):
+                ht.load_zarr(self.path, split=0)
+        finally:
+            if comm.rank == comm.size - 1:
+                fail.stop()
+
     def test_explicit_split_is_honoured(self):
         for split in (0, 1):
             with self.subTest(split=split):

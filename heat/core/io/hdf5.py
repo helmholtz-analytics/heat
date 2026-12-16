@@ -99,7 +99,12 @@ def load_hdf5(
     TypeError
         If any of the input parameters are not of correct type.
     ValueError
-        If a slice has a step other than 1.
+        If ``slices`` has more entries than the dataset has dimensions, or a slice has a
+        step other than 1.
+    OSError
+        If the file cannot be read, on every process.
+    KeyError
+        If the dataset does not exist, on every process.
 
     See Also
     --------
@@ -183,28 +188,38 @@ def load_hdf5(
     if not isinstance(dataset, str):
         raise TypeError(f"dataset must be str, not {type(dataset)}")
 
-    with h5py.File(path, "r") as handle:
-        data = handle[dataset]
-        dtype = types.canonical_heat_type(data.dtype if dtype is None else dtype)
-        requested = [] if slices is None else list(slices)[: data.ndim]
-        user_slices = [slice(None) if s is None else s for s in requested]
-        user_slices.extend(slice(None) for _ in range(data.ndim - len(user_slices)))
-        if any(s.step not in (None, 1) for s in user_slices):
-            raise ValueError("Slices with step != 1 are not supported")
-        gshape = tuple(len(range(*s.indices(n))) for s, n in zip(user_slices, data.shape))
-        split = sanitize_axis(gshape, split)
-        _, local_shape, local_slices = comm.chunk(gshape, split)
-        if 0 in local_shape:
-            larray = torch.empty(local_shape, dtype=dtype.torch_type(), device=device.torch_device)
-        else:
-            # read only the local region of the requested slices from disk
-            read_slices = tuple(
-                compose_slices(user_slice, local_slice, length)
-                for user_slice, local_slice, length in zip(user_slices, local_slices, data.shape)
-            )
-            larray = torch.tensor(
-                data[read_slices], dtype=dtype.torch_type(), device=device.torch_device
-            )
+    with collective_errors(comm):
+        with h5py.File(path, "r") as handle:
+            data = handle[dataset]
+            dtype = types.canonical_heat_type(data.dtype if dtype is None else dtype)
+            requested = [] if slices is None else list(slices)
+            if len(requested) > data.ndim:
+                raise ValueError(
+                    "slices Argument has more arguments than the length of the shape of the "
+                    f"dataset. {data.ndim} < {len(requested)}"
+                )
+            user_slices = [slice(None) if s is None else s for s in requested]
+            user_slices.extend(slice(None) for _ in range(data.ndim - len(user_slices)))
+            if any(s.step not in (None, 1) for s in user_slices):
+                raise ValueError("Slices with step != 1 are not supported")
+            gshape = tuple(len(range(*s.indices(n))) for s, n in zip(user_slices, data.shape))
+            split = sanitize_axis(gshape, split)
+            _, local_shape, local_slices = comm.chunk(gshape, split)
+            if 0 in local_shape:
+                larray = torch.empty(
+                    local_shape, dtype=dtype.torch_type(), device=device.torch_device
+                )
+            else:
+                # read only the local region of the requested slices from disk
+                read_slices = tuple(
+                    compose_slices(user_slice, local_slice, length)
+                    for user_slice, local_slice, length in zip(
+                        user_slices, local_slices, data.shape
+                    )
+                )
+                larray = torch.tensor(
+                    data[read_slices], dtype=dtype.torch_type(), device=device.torch_device
+                )
 
     return DNDarray(larray, gshape, dtype, split, device, comm, balanced=True)
 
@@ -245,6 +260,8 @@ def save_hdf5(
         If any of the input parameters are not of correct type.
     ValueError
         If the access mode is not understood.
+    OSError
+        If the file cannot be written, on every process.
 
     See Also
     --------
@@ -275,9 +292,10 @@ def save_hdf5(
 
     # attempt to perform parallel I/O if possible
     if hdf5_has_mpi():
-        with h5py.File(path, mode, driver="mpio", comm=data.comm.handle) as handle:
-            dset = handle.create_dataset(dataset, data.shape, dtype=dtype_name, **kwargs)
-            dset[slices] = data.larray.cpu() if is_split else data.larray[slices].cpu()
+        with collective_errors(data.comm):
+            with h5py.File(path, mode, driver="mpio", comm=data.comm.handle) as handle:
+                dset = handle.create_dataset(dataset, data.shape, dtype=dtype_name, **kwargs)
+                dset[slices] = (data.larray if is_split else data.larray[slices]).cpu().numpy()
 
     # otherwise the writes have to be serialized: rank 0 creates the file and writes its own
     # chunk, then hands a token around the ring; unsplit data is written by rank 0 alone
@@ -290,7 +308,7 @@ def save_hdf5(
                     with h5py.File(path, mode if rank == 0 else "r+") as handle:
                         if rank == 0:
                             handle.create_dataset(dataset, data.shape, dtype=dtype_name, **kwargs)
-                        handle[dataset][slices] = data.larray.cpu()
+                        handle[dataset][slices] = data.larray.cpu().numpy()
         else:
             with collective_errors(data.comm):
                 if rank == 0:
@@ -298,7 +316,7 @@ def save_hdf5(
                         dset = handle.create_dataset(
                             dataset, data.shape, dtype=dtype_name, **kwargs
                         )
-                        dset[...] = data.larray.cpu()
+                        dset[...] = data.larray.cpu().numpy()
 
 
 def load_multiple_hdf5(
@@ -346,6 +364,10 @@ def load_multiple_hdf5(
     ValueError
         If ``folder`` is not a directory or holds no HDF5 files, or if the datasets
         differ in their number of dimensions or in the size of any axis other than 0.
+    OSError
+        If a file cannot be read, on every process.
+    KeyError
+        If a file holds no dataset ``dataset``, on every process.
 
     See Also
     --------
@@ -385,10 +407,11 @@ def load_multiple_hdf5(
 
     shapes: list[tuple[int, ...]] = []
     dtypes: list[np.dtype] = []
-    for file in files:
-        with h5py.File(file, "r") as handle:
-            shapes.append(handle[dataset].shape)
-            dtypes.append(handle[dataset].dtype)
+    with collective_errors(comm):
+        for file in files:
+            with h5py.File(file, "r") as handle:
+                shapes.append(handle[dataset].shape)
+                dtypes.append(handle[dataset].dtype)
 
     if len(set(len(x) for x in shapes)) != 1:
         raise ValueError("Amount of dimensions of all hdf5 files must be the same")

@@ -182,15 +182,14 @@ def load_zarr(
                 "to concatenate along; pass split=<axis> explicitly"
             )
 
-        names = [os.path.relpath(p, start=path) for p in sorted(glob.glob(store_path))]
-        if not names:
-            raise FileNotFoundError(
-                f"Zarr wildcard pattern '{variable}' did not match any arrays in store '{path}'"
-            )
-
-        # each process reads its share of the arrays, rank 0 always gets at least one
-        first, count = split_file_indices(len(names), comm.rank, comm.size)
         with collective_errors(comm):
+            names = [os.path.relpath(p, start=path) for p in sorted(glob.glob(store_path))]
+            if not names:
+                raise FileNotFoundError(
+                    f"Zarr wildcard pattern '{variable}' did not match any arrays in store '{path}'"
+                )
+            # each process reads its share of the arrays, rank 0 always gets at least one
+            first, count = split_file_indices(len(names), comm.rank, comm.size)
             group = zarr.open_group(path, mode="r")
             tensors = [torch.from_numpy(group[name][:]) for name in names[first : first + count]]
         # processes without arrays take shape and dtype of an empty shard from rank 0
@@ -208,7 +207,8 @@ def load_zarr(
         return dndarray
 
     # standard single zarr array
-    arr = zarr.open_array(store=store_path, **kwargs)
+    with collective_errors(comm):
+        arr = zarr.open_array(store=store_path, **kwargs)
     stored_shape: Tuple[int, ...] = arr.shape
 
     if len(stored_shape) < len(requested):
