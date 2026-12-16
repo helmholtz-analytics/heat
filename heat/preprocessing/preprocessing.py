@@ -114,7 +114,7 @@ class StandardScaler(ht.TransformMixin, ht.BaseEstimator):
         tol = _tol_wrt_dtype(X)
         small = _almost_zero(self.scale_, tol)
         if small.any():
-            self.scale_ = ht.where(small, ht.ones_like(self.scale_), self.scale_)
+            self.scale_ = ht.where(small, 1.0, self.scale_)
             print(
                 "At least one of the features is almost constant (w.r.t. machine precision) and will not be scaled for this reason."
             )
@@ -237,7 +237,7 @@ class MinMaxScaler(ht.TransformMixin, ht.BaseEstimator):
         self.scale_ = self.data_range_ / (self.feature_range[1] - self.feature_range[0])
         small = _almost_zero(self.data_range_, tol)
         if small.any():
-            self.scale_ = ht.where(small, ht.ones_like(self.scale_), self.scale_)
+            self.scale_ = ht.where(small, 1.0, self.scale_)
             print(
                 "At least one of the features is almost constant (w.r.t. machine precision) and will not be scaled for this reason."
             )
@@ -348,7 +348,7 @@ class Normalizer(ht.TransformMixin, ht.BaseEstimator):
         tol = _tol_wrt_dtype(X)
         small = _almost_zero(X_norms, tol)
         if small.any():
-            X_norms = ht.where(small, ht.ones_like(X_norms), X_norms)
+            X_norms = ht.where(small, 1.0, X_norms)
             print(
                 "At least one of the data points has almost zero norm (w.r.t. machine precision) and will not be scaled for this reason."
             )
@@ -404,7 +404,7 @@ class MaxAbsScaler(ht.TransformMixin, ht.BaseEstimator):
         self.scale_ = self.max_abs_
         small = _almost_zero(self.scale_, tol)
         if small.any():
-            self.scale_ = ht.where(small, ht.ones_like(self.scale_), self.scale_)
+            self.scale_ = ht.where(small, 1.0, self.scale_)
             print(
                 "At least one of the features is almost constant zero (w.r.t. machine precision) and will not be scaled for this reason."
             )
@@ -571,7 +571,7 @@ class RobustScaler(ht.TransformMixin, ht.BaseEstimator):
             tol = _tol_wrt_dtype(X)
             small = _almost_zero(self.scale_, tol)
             if small.any():
-                self.scale_ = ht.where(small, ht.ones_like(self.scale_), self.scale_)
+                self.scale_ = ht.where(small, 1.0, self.scale_)
                 print(
                     "At least one of the features is almost constant (w.r.t. machine precision) and will not be scaled for this reason."
                 )

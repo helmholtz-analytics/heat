@@ -293,6 +293,29 @@ class TestNormalizer(TestCase):
                             )
 
 
+    def test_zero_scale_fallback_on_a_custom_communicator(self):
+        # one size-one communicator per process, distinct from the default one
+        sub = MPI.COMM_WORLD.Split(MPI.COMM_WORLD.Get_rank(), 0)
+        comm = ht.MPICommunication(sub)
+        try:
+            x = np.array([[0.0, 0.0], [np.nan, 1.0], [3.0, 4.0]], dtype=np.float32)
+            Y = ht.preprocessing.Normalizer().fit_transform(ht.array(x, split=0, comm=comm))
+            norms = np.linalg.norm(x, axis=1, keepdims=True)
+            expected = x / np.where(norms < 1e-8, 1.0, norms)
+            self.assertEqual(Y.split, 0)
+            self.assertEqual(Y.lshape, (3, 2))
+            np.testing.assert_allclose(Y.numpy(), expected, rtol=1e-6)
+
+            x = np.array([[1.0, 5.0], [2.0, 5.0], [3.0, 5.0]], dtype=np.float32)
+            Y = ht.preprocessing.StandardScaler().fit_transform(ht.array(x, split=1, comm=comm))
+            expected = (x - x.mean(axis=0)) / np.where(x.std(axis=0) < 1e-8, 1.0, x.std(axis=0))
+            self.assertEqual(Y.split, 1)
+            self.assertEqual(Y.lshape, (3, 2))
+            np.testing.assert_allclose(Y.numpy(), expected, rtol=1e-6, atol=1e-6)
+        finally:
+            sub.Free()
+
+
 class TestMaxAbsScaler(TestCase):
     def test_MaxAbsScaler(self):
         for split in [0, 1]:
