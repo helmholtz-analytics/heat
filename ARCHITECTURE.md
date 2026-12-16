@@ -49,6 +49,7 @@ Before implementing a new operation, inspect the closest reference implementatio
 - **Reductions & scans:** `heat/core/_operations.py` (`__reduce_op`, `__cum_op`) and `heat/core/statistics.py` (handle empty shards where `0 in x.lshape` using the operation's neutral element).
 - **All-pairs & matrix multiplication:** `heat/core/linalg/basics.py` (`matmul`, `outer`) and `heat/spatial/distance.py` (ring `Send`/`Recv` or pipelined `Ibcast` windows).
 - **Block decompositions:** `heat/core/linalg/qr.py` (TS-QR vs. column-block Gram-Schmidt depending on `split` and local shard aspect ratio).
+- **Parallel file I/O:** `heat/core/io/` (format registry, `collective_errors`, `serialized_writes`); read [`doc/source/IO.md`](doc/source/IO.md) before changing a reader or writer or adding a format.
 
 ---
 
