@@ -55,6 +55,7 @@ classifiers=[
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -88,7 +89,7 @@ examples = [
     "jupyter",
     "ipyparallel",
     "pillow",
-    "h5py>=3.11",
+    "h5py>=3.11; python_version < '3.15'",
 ]
 
 dev = [
@@ -106,7 +107,7 @@ dev = [
     "perun",
 
     # Additional dependencies required to run the entire test suite
-    "h5py>=3.11",
+    "h5py>=3.11; python_version < '3.15'",
     "netCDF4>=1.7",
     "zarr>=3.0,<3.2",
     "pandas",
