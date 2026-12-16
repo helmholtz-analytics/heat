@@ -8,6 +8,7 @@ level, so that ``import heat`` does not pay for it.
 from __future__ import annotations
 
 import functools
+import itertools
 import warnings
 
 import os
@@ -56,14 +57,16 @@ def load_csv(
     Loads data from a CSV file.
 
     The data may be distributed among multiple processing nodes via the ``split`` flag.
-    With ``split=0`` every process reads only its own portion of the file.
+    With ``split=0`` every process reads only its own portion of the file. With
+    ``split=1`` every process reads the file line by line and keeps only its own columns.
 
     Parameters
     ----------
     path : str
         Path to the CSV file to be read.
     header_lines : int, optional
-        The number of lines at the beginning of the file that should not be considered as data.
+        The number of lines at the beginning of the file that should not be considered as
+        data. Empty lines count too.
     sep : str, optional
         The single ``char`` or ``str`` that separates the values in each row.
     dtype : datatype, optional
@@ -88,9 +91,10 @@ def load_csv(
     TypeError
         If any of the input parameters are not of correct type.
     ValueError
-        If ``split`` is not one of ``None``, 0 or 1, a value cannot be parsed as a number,
-        or the rows do not all have the same number of values. With ``split=0`` a failure
-        on any process raises on every process.
+        If ``split`` is not one of ``None``, 0 or 1, ``header_lines`` is negative, a line
+        cannot be decoded with ``encoding``, a value cannot be parsed as a number, or the
+        lines do not all have the same number of values. A failure on any process raises
+        on every process.
 
     See Also
     --------
@@ -99,8 +103,8 @@ def load_csv(
 
     Notes
     -----
-    With ``split=0``, lines may end in ``\\n``, ``\\r\\n`` or ``\\r``, and empty lines are
-    skipped.
+    Lines may end in ``\\n``, ``\\r\\n`` or ``\\r``, also mixed within a file, and empty
+    lines are skipped. Every ``split`` reads the same values from a file.
 
     Examples
     --------
@@ -131,6 +135,8 @@ def load_csv(
         raise TypeError(f"separator must be str, not {type(sep)}")
     if not isinstance(header_lines, int):
         raise TypeError(f"header_lines must int, not {type(header_lines)}")
+    if header_lines < 0:
+        raise ValueError(f"header_lines must not be negative, but is {header_lines}")
     if split not in [None, 0, 1]:
         raise ValueError(f"split must be in [None, 0, 1], but is {split}")
 
@@ -139,11 +145,44 @@ def load_csv(
 
     match split:
         case None:
-            return _load_csv_split_none(path, header_lines, sep, dtype, device, comm)
+            return _load_csv_split_none(path, header_lines, sep, dtype, encoding, device, comm)
         case 0:
             return _load_csv_split_0(path, header_lines, sep, dtype, encoding, device, comm)
         case _:
-            return _load_csv_split_1(path, header_lines, sep, dtype, device, comm)
+            return _load_csv_split_1(path, header_lines, sep, dtype, encoding, device, comm)
+
+
+def _parse_csv_lines(
+    lines: Iterable[str],
+    sep: str,
+    dtype: Type[datatype],
+    device: Device,
+    columns: slice = slice(None),
+) -> torch.Tensor:
+    """
+    Parses the non-empty ``lines`` of a CSV file, keeping the values in ``columns``.
+
+    Returns a tensor with one row per non-empty line and one column per kept value.
+
+    Raises
+    ------
+    ValueError
+        If a kept value is not a number, or the lines differ in their number of values.
+    """
+    rows: List[List[float]] = []
+    width = 0
+    for line in lines:
+        # a line may still end in its terminator, whichever it is
+        line = line.rstrip("\r\n")
+        if not line:
+            continue
+        values = line.split(sep)
+        if rows and len(values) != width:
+            raise ValueError(f"expected {width} values per line, found {len(values)}: {line!r}")
+        width = len(values)
+        rows.append([float(val) for val in values[columns]])
+    local = torch.tensor(rows, dtype=dtype.torch_type(), device=device.torch_device)
+    return local.reshape((len(rows), len(range(width)[columns])))
 
 
 def _load_csv_split_none(
@@ -151,17 +190,16 @@ def _load_csv_split_none(
     header_lines: int,
     sep: str,
     dtype: Type[datatype],
+    encoding: str,
     device: Device,
     comm: MPICommunication,
 ) -> DNDarray:
     """Reads the whole CSV file on every process, see :func:`load_csv`."""
-    with open(path) as f:
-        data = f.readlines()[header_lines:]
-    result: List[List[float]] = []
-    for line in data:
-        values = line.replace("\n", "").replace("\r", "").split(sep)
-        result.append([float(val) for val in values])
-    return factories.array(result, dtype=dtype, split=None, device=device, comm=comm)
+    with collective_errors(comm):
+        # universal newlines: lines end in \n, \r\n or \r
+        with open(path, encoding=encoding) as f:
+            local = _parse_csv_lines(itertools.islice(f, header_lines, None), sep, dtype, device)
+    return factories.array(local, split=None, device=device, comm=comm)
 
 
 def _load_csv_split_0(
@@ -182,20 +220,19 @@ def _load_csv_split_0(
     lets every process find its line starts on its own. A process whose range holds no line
     start gets an empty shard.
     """
-    file_size = os.stat(path).st_size
-    counts, displs, _ = comm.counts_displs_shape((file_size, 1), 0)
-    begin = displs[comm.rank]
-    end = begin + counts[comm.rank]
-
     with collective_errors(comm):
+        file_size = os.stat(path).st_size
+        counts, displs, _ = comm.counts_displs_shape((file_size, 1), 0)
+        begin = displs[comm.rank]
+        end = begin + counts[comm.rank]
         with open(path, "rb") as f:
             f.seek(max(begin - 1, 0))
             # a line break in front of the file makes its first byte a line start
             chunk = (b"" if begin else b"\n") + f.read(end - max(begin - 1, 0))
-    buffer = np.frombuffer(chunk, dtype=np.uint8)
-    before, at = buffer[:-1], buffer[1:]
-    is_start = (before == ord("\n")) | ((before == ord("\r")) & (at != ord("\n")))
-    starts = (np.flatnonzero(is_start) + begin).tolist()
+        buffer = np.frombuffer(chunk, dtype=np.uint8)
+        before, at = buffer[:-1], buffer[1:]
+        is_start = (before == ord("\n")) | ((before == ord("\r")) & (at != ord("\n")))
+        starts = (np.flatnonzero(is_start) + begin).tolist()
 
     # first line start of every process, -1 if it has none, and its number of line starts
     firsts = comm.allgather((starts[0] if starts else -1, len(starts)))
@@ -204,22 +241,18 @@ def _load_csv_split_0(
     # the last local line ends where the next process holding a line start begins its first
     stop = next((first for first, _ in firsts[comm.rank + 1 :] if first >= 0), file_size)
 
-    rows: List[List[float]] = []
     with collective_errors(comm):
+        lines: List[str] = []
         if starts:
             with open(path, "rb") as f:
                 f.seek(end)
                 text = chunk[starts[0] - begin + 1 :] + f.read(stop - end)
             bounds = [start - starts[0] for start in starts] + [len(text)]
-            for line_begin, line_end in zip(bounds[:-1], bounds[1:]):
-                # a line ends with its own terminator, if any, so mixed endings work too
-                line = text[line_begin:line_end].rstrip(b"\r\n").decode(encoding)
-                if line:
-                    rows.append([float(val) for val in line.split(sep)])
-        local = torch.tensor(rows, dtype=dtype.torch_type(), device=device.torch_device)
+            lines = [text[a:b].decode(encoding) for a, b in zip(bounds[:-1], bounds[1:])]
+        local = _parse_csv_lines(lines, sep, dtype, device)
 
-    columns = comm.allreduce(local.shape[1] if rows else 0, op=MPI.MAX)
-    if not rows:
+    columns = comm.allreduce(local.shape[1], op=MPI.MAX)
+    if not len(local):
         local = local.reshape((0, columns))
     data = factories.array(local, is_split=0, device=device, comm=comm)
     data.balance_()
@@ -231,25 +264,23 @@ def _load_csv_split_1(
     header_lines: int,
     sep: str,
     dtype: Type[datatype],
+    encoding: str,
     device: Device,
     comm: MPICommunication,
 ) -> DNDarray:
     """Reads a CSV file distributed by columns, see :func:`load_csv`."""
-    local_rows: List[List[float]] = []
-    with open(path) as f:
-        for _ in range(header_lines):
-            f.readline()
-        line = f.readline()
-        row = [float(val) for val in line.replace("\n", "").replace("\r", "").split(sep)]
-        rows = len(row)
-
-        chunk, displs, _ = comm.counts_displs_shape((1, rows), 1)
-        local_rows.append(row[displs[comm.rank] : displs[comm.rank] + chunk[comm.rank]])
-        # Read file line by line till EOF reached
-        for line in iter(f.readline, ""):
-            row = [float(val) for val in line.replace("\n", "").replace("\r", "").split(sep)]
-            local_rows.append(row[displs[comm.rank] : displs[comm.rank] + chunk[comm.rank]])
-    return factories.array(local_rows, dtype=dtype, is_split=1, device=device, comm=comm)
+    with collective_errors(comm):
+        # universal newlines: lines end in \n, \r\n or \r
+        with open(path, encoding=encoding) as f:
+            lines = itertools.islice(f, header_lines, None)
+            # the first non-empty line tells how many columns there are to distribute
+            first = next((line for line in lines if line.rstrip("\r\n")), "")
+            width = len(first.split(sep)) if first else 0
+            counts, displs, _ = comm.counts_displs_shape((1, width), 1)
+            columns = slice(displs[comm.rank], displs[comm.rank] + counts[comm.rank])
+            rest = itertools.chain([first], lines)
+            local = _parse_csv_lines(rest, sep, dtype, device, columns)
+    return factories.array(local, is_split=1, device=device, comm=comm)
 
 
 def save_csv(

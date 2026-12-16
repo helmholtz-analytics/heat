@@ -89,6 +89,13 @@ class TestCSV(IOTestCase):
         with self.assertRaisesRegex(ValueError, "split must be in"):
             ht.load_csv(self.CSV_PATH, sep=";", split=2)
 
+    def test_load_csv_rejects_negative_header_lines(self):
+        """A negative number of header lines is an error for every split."""
+        for split in (None, 0, 1):
+            with self.subTest(split=split):
+                with self.assertRaisesRegex(ValueError, "header_lines must not be negative"):
+                    ht.load_csv(self.CSV_PATH, sep=";", header_lines=-1, split=split)
+
     def test_load_csv_split_1_skips_header_lines(self):
         """Column-wise loading starts after the header lines."""
         expected = self.IRIS[9:].cpu().numpy()
@@ -114,36 +121,107 @@ class TestCSV(IOTestCase):
                 np.testing.assert_array_equal(loaded.numpy(), expected)
         ht.MPI_WORLD.Barrier()
 
-    def test_load_csv_split_0_matches_loadtxt(self):
-        """Row-wise loading agrees with ``np.loadtxt`` for any line ending and file length.
+    def test_load_csv_matches_loadtxt(self):
+        """Every split agrees with ``np.loadtxt`` for any line ending and file length.
 
         Covers ``\\r\\n`` on several processes (#2756), files with fewer lines than
         processes (#2755), header lines spanning several byte ranges, and empty lines.
         """
         folder, tmpdir = self.get_tmpdir()
         comm = ht.MPI_WORLD
-        cases = itertools.product(("\n", "\r\n", "\r"), (1, 2, 3, 8), (0, 2), (False, True))
-        for ending, n_rows, header_lines, blank in cases:
-            with self.subTest(ending=repr(ending), rows=n_rows, header=header_lines, blank=blank):
-                expected = np.arange(3 * n_rows, dtype=np.float32).reshape((n_rows, 3)) / 4 - 1
-                lines = [f"header line {i}, " * 4 for i in range(header_lines)]
-                for row in expected:
-                    lines.append(",".join(str(value) for value in row))
-                    if blank:
-                        lines.append("")
-                path = os.path.join(folder, f"{len(ending)}_{n_rows}_{header_lines}_{blank}.csv")
-                if comm.rank == 0:
-                    with open(path, "w", newline="") as handle:
-                        handle.write(ending.join(lines) + ending)
-                comm.Barrier()
+        endings = {"lf": ("\n",), "crlf": ("\r\n",), "cr": ("\r",), "mixed": ("\r\n", "\n", "\r")}
+        cases = itertools.product(endings, (1, 2, 3, 8), (0, 2), (False, True))
+        for name, n_rows, header_lines, blank in cases:
+            expected = np.arange(3 * n_rows, dtype=np.float32).reshape((n_rows, 3)) / 4 - 1
+            lines = [f"header line {i}, " * 4 for i in range(header_lines)]
+            for row in expected:
+                lines.append(",".join(str(value) for value in row))
+                if blank:
+                    lines.append("")
+            ends = endings[name]
+            path = os.path.join(folder, f"{name}_{n_rows}_{header_lines}_{blank}.csv")
+            if comm.rank == 0:
+                with open(path, "w", newline="") as handle:
+                    handle.write("".join(line + ends[i % len(ends)] for i, line in enumerate(lines)))
+            comm.Barrier()
+            reference = np.loadtxt(path, delimiter=",", skiprows=header_lines, ndmin=2)
 
-                loaded = ht.load_csv(path, header_lines=header_lines, split=0)
-                reference = np.loadtxt(path, delimiter=",", skiprows=header_lines, ndmin=2)
-                _, lshape, _ = comm.chunk(reference.shape, 0)
-                self.assertEqual(loaded.split, 0)
-                self.assertEqual(loaded.shape, reference.shape)
+            for split in (None, 0, 1):
+                with self.subTest(ending=name, rows=n_rows, header=header_lines, blank=blank, split=split):
+                    loaded = ht.load_csv(path, header_lines=header_lines, split=split)
+                    _, lshape, _ = comm.chunk(reference.shape, split)
+                    self.assertEqual(loaded.split, split)
+                    self.assertEqual(loaded.shape, reference.shape)
+                    self.assertEqual(loaded.lshape, lshape)
+                    np.testing.assert_array_equal(loaded.numpy(), reference.astype(np.float32))
+        comm.Barrier()
+
+    def test_load_csv_encoding(self):
+        """Every split decodes with ``encoding``, here a latin-1 header and separator."""
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        path = os.path.join(folder, "latin1.csv")
+        expected = np.arange(4 * comm.size + 2, dtype=np.float32).reshape((-1, 2))
+        if comm.rank == 0:
+            with open(path, "w", encoding="latin-1", newline="") as handle:
+                handle.write("größe§breite\r\n")
+                handle.writelines(f"{a}§{b}\r\n" for a, b in expected)
+        comm.Barrier()
+        reference = np.loadtxt(path, delimiter="§", skiprows=1, encoding="latin-1", ndmin=2)
+        np.testing.assert_array_equal(reference, expected)
+        for split in (None, 0, 1):
+            with self.subTest(split=split):
+                loaded = ht.load_csv(path, header_lines=1, sep="§", encoding="latin-1", split=split)
+                _, lshape, _ = comm.chunk(expected.shape, split)
+                self.assertEqual(loaded.split, split)
                 self.assertEqual(loaded.lshape, lshape)
-                np.testing.assert_array_equal(loaded.numpy(), reference.astype(np.float32))
+                np.testing.assert_array_equal(loaded.numpy(), expected)
+                with self.assertRaises(ValueError):
+                    ht.load_csv(path, header_lines=1, sep="§", split=split)
+        comm.Barrier()
+
+    def test_load_csv_parse_error_raises_on_every_rank(self):
+        """A value that cannot be parsed on one process raises on all of them, for any split."""
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        path = os.path.join(folder, "broken.csv")
+        if comm.rank == 0:
+            with open(path, "w") as handle:
+                handle.write("1,2,3,4,5\n" * 4 * comm.size + "1,2,3,4,x\n")
+        comm.Barrier()
+        for split in (None, 0, 1):
+            with self.subTest(split=split):
+                with self.assertRaisesRegex(ValueError, "could not convert"):
+                    ht.load_csv(path, split=split)
+        comm.Barrier()
+
+    def test_load_csv_read_error_on_one_rank_raises_on_every_rank(self):
+        """A file that only the last process cannot read raises on all of them, without a hang."""
+        comm = ht.MPI_WORLD
+        failing = comm.rank == comm.size - 1
+        for target, split in (("builtins.open", None), ("builtins.open", 0), ("builtins.open", 1), ("os.stat", 0)):
+            with self.subTest(target=target, split=split):
+                with (
+                    patch(target, side_effect=OSError("cannot read")) if failing else contextlib.nullcontext()
+                ):
+                    with self.assertRaisesRegex(OSError, "cannot read"):
+                        ht.load_csv(self.CSV_PATH, sep=";", split=split)
+        comm.Barrier()
+
+    def test_load_csv_ragged_lines_are_rejected(self):
+        """Lines with differing numbers of values raise on every process, for any split."""
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        path = os.path.join(folder, "ragged.csv")
+        if comm.rank == 0:
+            with open(path, "w") as handle:
+                handle.write("1,2,3,4,5\n" * 2 + "1,2,3,4,5,6\n")
+        comm.Barrier()
+        for split in (None, 0, 1):
+            with self.subTest(split=split):
+                # on several processes, split=0 finds the mismatch when assembling the shards
+                with self.assertRaisesRegex(ValueError, "values|inconsistent shapes"):
+                    ht.load_csv(path, split=split)
         comm.Barrier()
 
     def test_load_csv_split_0_without_final_line_break(self):
@@ -161,19 +239,6 @@ class TestCSV(IOTestCase):
         self.assertEqual(loaded.split, 0)
         self.assertEqual(loaded.lshape, lshape)
         np.testing.assert_array_equal(loaded.numpy(), expected)
-        comm.Barrier()
-
-    def test_load_csv_split_0_parse_error_raises_on_every_rank(self):
-        """A line that cannot be parsed on one process raises on all of them."""
-        folder, tmpdir = self.get_tmpdir()
-        comm = ht.MPI_WORLD
-        path = os.path.join(folder, "broken.csv")
-        if comm.rank == 0:
-            with open(path, "w") as handle:
-                handle.write("1,2\n" * 4 * comm.size + "x,2\n")
-        comm.Barrier()
-        with self.assertRaisesRegex(ValueError, "could not convert"):
-            ht.load_csv(path, split=0)
         comm.Barrier()
 
     def test_save_csv_comm_keeps_its_position(self):
