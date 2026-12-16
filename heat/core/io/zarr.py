@@ -1,0 +1,359 @@
+"""Reading and writing Heat arrays in the Zarr format.
+
+This module is called ``zarr``, but ``import zarr`` resolves to the third-party package:
+Python 3 imports are absolute. The library is only resolved on first use anyway, through
+:func:`heat.core._config.require_dependency`, so that ``import heat`` does not pay for it.
+"""
+
+from __future__ import annotations
+
+import os
+import glob
+import math
+import operator
+import warnings
+from functools import reduce
+from typing import Any, Iterable, Optional, Tuple, Type, Union
+
+import numpy as np
+import torch
+
+from .. import factories
+from .. import types
+from .._config import is_installed, require_dependency
+from ..communication import Communication
+from ..devices import Device
+from ..dndarray import DNDarray
+from ..stride_tricks import sanitize_axis
+from ..types import datatype
+from ._registry import register_format, supports
+from .utils import (
+    collective_errors,
+    compose_slices,
+    sanitize_load_args,
+    sanitize_save_args,
+    split_file_indices,
+)
+
+__all__ = ["supports_zarr"]
+if is_installed("zarr"):
+    __all__.extend(["load_zarr", "save_zarr"])
+
+#: File extensions handled by this module.
+EXTENSIONS = frozenset([".zarr"])
+
+
+def supports_zarr() -> bool:
+    """
+    Returns ``True`` if zarr can be imported, ``False`` otherwise.
+
+    .. deprecated:: 1.10.0
+        Use :func:`heat.io.supports` instead, e.g. ``ht.io.supports("zarr")``.
+
+    Returns
+    -------
+    bool
+        Whether zarr can be imported.
+    """
+    warnings.warn(
+        "supports_zarr() is deprecated and will be removed in a future release; "
+        "use ht.io.supports('zarr') instead",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return supports("zarr")
+
+
+def load_zarr(
+    path: str,
+    variable: Optional[str] = None,
+    split: Optional[int] = None,
+    device: Optional[Union[str, Device]] = None,
+    comm: Optional[Communication] = None,
+    slices: Union[None, slice, Iterable[Union[slice, None]]] = None,
+    dtype: Optional[Type[datatype]] = None,
+    **kwargs: Any,
+) -> DNDarray:
+    """
+    Loads data from a Zarr store into a DNDarray.
+
+    ``path`` can either point to a single Zarr array or a Zarr group. In the latter
+    case, ``variable`` must be provided to specify which array in the group to load. If
+    ``variable`` contains a wildcard pattern (e.g. ``RECEIVER_*/DATA``), all matching
+    arrays are loaded and concatenated along the ``split`` axis, in sorted order of their
+    paths. Each process then reads only its own arrays.
+
+    Parameters
+    ----------
+    path : str
+        Path to the Zarr store.
+    variable : str, optional
+        If the Zarr store is a group, the variable (or path to variable) to load from the group.
+        Can contain a wildcard pattern to load and concatenate arrays stored in slices in different directories.
+    split : int, optional
+        Along which axis the resulting array should be split. Defaults to ``None``,
+        meaning every process holds the whole array. Loading with a wildcard
+        ``variable`` concatenates across files and therefore requires an axis.
+    device : str or Device, optional
+        The device id on which to place the data, defaults to globally set default device.
+    comm : Communication, optional
+        The communication to use for the data distribution, defaults to global default.
+    slices : slice or Iterable[slice or None], optional
+        Load only the specified slices of the array, one per leading axis, instead of
+        everything. ``None`` selects a whole axis. Slice steps must be positive.
+    dtype : datatype, optional
+        Data type of the resulting array. Defaults to the data type of the stored arrays.
+    **kwargs : Any
+        Additional arguments passed to :func:`zarr.open_array`. Not used when loading
+        with a wildcard ``variable``.
+
+    Returns
+    -------
+    DNDarray
+        The data read from the store.
+
+    Raises
+    ------
+    TypeError
+        If ``path`` is not a string, ``split`` is neither None nor an integer, or
+        ``slices`` is neither a slice nor an iterable of slices.
+    ValueError
+        If ``slices`` has more entries than the array has dimensions, or a wildcard
+        ``variable`` is given without a split axis.
+    FileNotFoundError
+        If a wildcard ``variable`` matches no arrays.
+    NotImplementedError
+        If the ``slices`` argument is used in conjunction with a wildcard ``variable`` argument.
+
+    See Also
+    --------
+    :func:`save_zarr` : Saves data to a Zarr store.
+
+    Notes
+    -----
+    An error raised while reading on any process is raised on every process.
+
+    Examples
+    --------
+    >>> x = ht.arange(20).reshape((10, 2))
+    >>> ht.save_zarr(x, "data.zarr")
+    >>> a = ht.load_zarr("data.zarr", split=0)
+    >>> a.lshape
+    [0/1] (5, 2)
+    [1/1] (5, 2)
+    >>> b = ht.load_zarr("data.zarr", split=0, slices=slice(2, 8))
+    >>> b.shape
+    [0/1] (6, 2)
+    [1/1] (6, 2)
+    >>> b.lshape
+    [0/1] (3, 2)
+    [1/1] (3, 2)
+
+    Loading and concatenating the arrays ``RECEIVER_1/DATA``, ``RECEIVER_2/DATA``, ... of
+    a group, each of shape ``(1, 5)``:
+
+    >>> ht.load_zarr("my_data.zarr", variable="RECEIVER_*/DATA", split=0)
+    DNDarray([[ 1.0000,  2.7183,  7.3891, 20.0855, 54.5981],
+              [ 1.0000,  2.7183,  7.3891, 20.0855, 54.5981],
+              [ 1.0000,  2.7183,  7.3891, 20.0855, 54.5981]], dtype=ht.float32, device=cpu:0, split=0)
+    """
+    zarr = require_dependency("zarr")
+    device, comm = sanitize_load_args(path, split, device, comm)
+
+    if not isinstance(slices, (slice, Iterable)) and slices is not None:
+        raise TypeError(f"Slices Argument must be slice, tuple or None and not {type(slices)}")
+    requested = list(slices) if isinstance(slices, Iterable) else [slices]
+    for elem in requested:
+        if not isinstance(elem, slice) and elem is not None:
+            raise TypeError(f"Tuple values of slices must be slice or None, not {type(elem)}")
+
+    store_path = os.path.join(path, variable) if variable else path
+    if dtype is not None:
+        dtype = types.canonical_heat_type(dtype)
+
+    if variable and "*" in variable:
+        # `variable` contains a wildcard pattern
+        # e.g. data were chunked at write-out and stored in multiple directories
+        if slices is not None:
+            raise NotImplementedError("Slicing is not supported when loading with a wildcard.")
+        if split is None:
+            raise ValueError(
+                "loading with a wildcard concatenates across files and needs an axis "
+                "to concatenate along; pass split=<axis> explicitly"
+            )
+
+        with collective_errors(comm):
+            names = [os.path.relpath(p, start=path) for p in sorted(glob.glob(store_path))]
+            if not names:
+                raise FileNotFoundError(
+                    f"Zarr wildcard pattern '{variable}' did not match any arrays in store '{path}'"
+                )
+            # each process reads its share of the arrays, rank 0 always gets at least one
+            first, count = split_file_indices(len(names), comm.rank, comm.size)
+            group = zarr.open_group(path, mode="r")
+            tensors = [torch.from_numpy(group[name][:]) for name in names[first : first + count]]
+        # processes without arrays take shape and dtype of an empty shard from rank 0
+        shape, torch_dtype = comm.bcast(
+            (tensors[0].shape, tensors[0].dtype) if comm.rank == 0 else None, root=0
+        )
+        split = sanitize_axis(shape, axis=split)
+        with collective_errors(comm):
+            if tensors:
+                local = torch.cat(tensors, dim=split)
+            else:
+                local = torch.empty(shape[:split] + (0,) + shape[split + 1 :], dtype=torch_dtype)
+        dndarray = factories.array(local, dtype=dtype, is_split=split, device=device, comm=comm)
+        dndarray.balance_()
+        return dndarray
+
+    # standard single zarr array
+    with collective_errors(comm):
+        arr = zarr.open_array(store=store_path, **kwargs)
+    stored_shape: Tuple[int, ...] = arr.shape
+
+    if len(stored_shape) < len(requested):
+        raise ValueError(
+            f"slices Argument has more arguments than the length of the shape of the array. {len(stored_shape)} < {len(requested)}"
+        )
+
+    user_slices = [elem if elem is not None else slice(None) for elem in requested]
+    user_slices.extend([slice(None) for _ in range(abs(len(user_slices) - len(stored_shape)))])
+
+    if dtype is None:
+        dtype = types.canonical_heat_type(arr.dtype)
+    split = sanitize_axis(stored_shape, axis=split)
+
+    shape = tuple(
+        len(range(*tslice.indices(length))) for length, tslice in zip(stored_shape, user_slices)
+    )
+    offset, local_shape, local_slices = comm.chunk(shape, split)
+
+    # compose the user's slices with this process' chunk, so that only the local
+    # region is read from disk rather than the whole array on every process
+    read_slices = tuple(
+        compose_slices(user_slice, local_slice, length)
+        for user_slice, local_slice, length in zip(user_slices, local_slices, stored_shape)
+    )
+
+    with collective_errors(comm):
+        local = arr[read_slices]
+    return factories.array(local, dtype=dtype, is_split=split, device=device, comm=comm)
+
+
+def save_zarr(dndarray: DNDarray, path: str, overwrite: bool = False, **kwargs: Any) -> None:
+    """
+    Saves a DNDarray to a Zarr store.
+
+    All processes write their part of the data in parallel; see the Notes for how the
+    chunks of the store are chosen.
+
+    Parameters
+    ----------
+    dndarray : DNDarray
+        DNDarray to save.
+    path : str
+        Path to the Zarr store to be written.
+    overwrite : bool, optional
+        Whether to overwrite an existing array.
+    **kwargs : Any
+        Additional arguments passed to :func:`zarr.create` and :func:`zarr.open`.
+
+    Raises
+    ------
+    TypeError
+        If ``dndarray`` is not a DNDarray, or ``path`` is not a string.
+    RuntimeError
+        If ``path`` already exists and ``overwrite`` is False.
+
+    See Also
+    --------
+    :func:`load_zarr` : Loads data from a Zarr store.
+
+    Notes
+    -----
+    If rank 0 fails to create the store, or any rank fails while writing, all ranks
+    raise. The store may then be partially written.
+
+    Zarr functions by chunking the data, where a chunk is a file inside the store.
+    The problem is that only one process writes to it at a time. Therefore when two
+    processes try to write to the same chunk one will fail, unless the other finishes before
+    the other starts.
+
+    To avoid this, the chunk length along the split axis is the greatest common divisor of
+    the local lengths of all processes, so that every process' region starts and ends on a
+    chunk boundary. E.g. 9 rows on 4 processes are distributed as (3, 2, 2, 2), giving
+    chunks of 1 row. Unbalanced distributions can therefore lead to small chunks and slow
+    writes.
+
+    Another problem with this approach is that we tell zarr to have full chunks, i.e. if the array has shape
+    (10_000, 10_000) and we split it at axis=0 with 4 processes we have chunks of (2_500, 10_000). Zarr will
+    load the whole chunk into memory making it memory intensive and probably inefficient. A better approach
+    would be to have a smaller chunk size, for example half of it, but that cannot be determined at all times
+    so the current approach is a compromise. Chunks are, however, halved along the split axis while they
+    exceed the 2 GiB limit of the Zarr codecs.
+
+    Another problem is the split=None scenario. In this case every process has the same data, so only one needs
+    to write, so we ignore chunking, let zarr decide the chunk size and let only one process, i.e. rank 0, write.
+
+    Examples
+    --------
+    >>> x = ht.arange(20, split=0).reshape((10, 2), new_split=0)
+    >>> ht.save_zarr(x, "data.zarr", overwrite=True)
+    >>> ht.load_zarr("data.zarr", split=0).lshape
+    [0/1] (5, 2)
+    [1/1] (5, 2)
+    """
+    zarr = require_dependency("zarr")
+    sanitize_save_args(dndarray, path)
+
+    comm = dndarray.comm
+    axis = dndarray.split
+    rank = comm.rank
+    counts, offsets = dndarray.counts_displs() if axis is not None else ((), ())
+
+    with collective_errors(comm):
+        if rank == 0:
+            if os.path.exists(path) and not overwrite:
+                raise RuntimeError("Given Path already exists.")
+
+            zarr_create_kwargs = {
+                "store": path,
+                "shape": dndarray.gshape,
+                "dtype": dndarray.dtype.char(),
+                "overwrite": overwrite,
+                **kwargs,
+            }
+            if axis is not None and comm.size > 1:
+                # Every rank boundary must align with a chunk boundary. Otherwise,
+                # parallel writes to the same chunk can overwrite each other.
+                chunks = [max(1, size) for size in dndarray.gshape]
+                chunks[axis] = math.gcd(*counts) or 1
+                codec_limit_bytes = 2**31 - 1  # PR#1766
+                while (
+                    reduce(operator.mul, chunks, 1) * dndarray.larray.element_size()
+                    > codec_limit_bytes
+                    and chunks[axis] > 1
+                ):
+                    chunks[axis] = chunks[axis] // 2 if chunks[axis] % 2 == 0 else 1
+                zarr_create_kwargs["chunks"] = chunks
+
+            zarr.create(**zarr_create_kwargs)
+
+    with collective_errors(comm):
+        zarr_array = zarr.open(store=path, mode="r+", **kwargs)
+
+        if axis is not None and counts[rank]:
+            slices = [slice(None)] * dndarray.ndim
+            slices[axis] = slice(offsets[rank], offsets[rank] + counts[rank])
+            zarr_array[tuple(slices)] = dndarray.larray.cpu().numpy()
+        elif axis is None and rank == 0:
+            zarr_array[...] = dndarray.larray.cpu().numpy()
+
+
+register_format(
+    "zarr",
+    EXTENSIONS,
+    dependency="zarr",
+    loader=load_zarr,
+    saver=save_zarr,
+)
