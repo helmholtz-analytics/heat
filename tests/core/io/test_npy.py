@@ -6,6 +6,7 @@ import random
 import numpy as np
 
 import heat as ht
+from heat.core.io.utils import split_file_indices
 
 from ._base import IOTestCase
 
@@ -15,47 +16,47 @@ class TestNPY(IOTestCase):
 
     def test_load_npy_int(self):
         temp_path, tmpdir = self.get_tmpdir()
-        # testing for int arrays
-        if ht.MPI_WORLD.rank == 0:
-            crea_array = []
-            for i in range(0, ht.MPI_WORLD.size * 5):
-                x = np.random.randint(1000, size=(random.randint(0, 30), 6, 11))
+        comm = ht.MPI_WORLD
+        # every rank generates the same arrays, so that each can check the result
+        rng = np.random.default_rng(42)
+        arrays = [
+            rng.integers(1000, size=(rng.integers(0, 30), 6, 11)) for _ in range(comm.size * 5)
+        ]
+        if comm.rank == 0:
+            for i, x in enumerate(arrays):
                 np.save(os.path.join(temp_path, f"int_data{i:06d}.npy"), x)
-                crea_array.append(x)
-            int_array = np.concatenate(crea_array)
-        ht.MPI_WORLD.Barrier()
-        load_array = ht.load_npy_from_path(
-            str(temp_path), dtype=ht.int32, split=0
-        )
-        load_array_npy = load_array.numpy()
+        comm.Barrier()
+        load_array = ht.load_npy_from_path(str(temp_path), dtype=ht.int32, split=0)
 
+        idx, count = split_file_indices(len(arrays), comm.rank, comm.size)
         self.assertIsInstance(load_array, ht.DNDarray)
         self.assertEqual(load_array.dtype, ht.int32)
-        if ht.MPI_WORLD.rank == 0:
-            self.assertTrue((load_array_npy == int_array).all())
+        self.assertEqual(load_array.split, 0)
+        self.assertEqual(load_array.lshape, np.concatenate(arrays[idx : idx + count]).shape)
+        np.testing.assert_array_equal(load_array.numpy(), np.concatenate(arrays))
+        comm.Barrier()
 
     def test_load_npy_float(self):
+        if self.is_mps:
+            self.skipTest("float64 is not supported on MPS")
         temp_path, tmpdir = self.get_tmpdir()
-        # testing for float arrays and split dimension other than 0
-        if ht.MPI_WORLD.rank == 0:
-            crea_array = []
-            for i in range(0, ht.MPI_WORLD.size * 5 + 1):
-                x = np.random.rand(2, random.randint(1, 10), 11)
+        comm = ht.MPI_WORLD
+        # split dimension other than 0
+        rng = np.random.default_rng(42)
+        arrays = [rng.random((2, rng.integers(1, 10), 11)) for _ in range(comm.size * 5 + 1)]
+        if comm.rank == 0:
+            for i, x in enumerate(arrays):
                 np.save(os.path.join(temp_path, f"float_data{i:06d}.npy"), x)
-                crea_array.append(x)
-            float_array = np.concatenate(crea_array, 1)
-        ht.MPI_WORLD.Barrier()
+        comm.Barrier()
+        load_array = ht.load_npy_from_path(str(temp_path), dtype=ht.float64, split=1)
 
-        if not self.is_mps:
-            # float64 not supported in MPS
-            load_array = ht.load_npy_from_path(
-                str(temp_path), dtype=ht.float64, split=1
-            )
-            load_array_npy = load_array.numpy()
-            self.assertIsInstance(load_array, ht.DNDarray)
-            self.assertEqual(load_array.dtype, ht.float64)
-            if ht.MPI_WORLD.rank == 0:
-                self.assertTrue((load_array_npy == float_array).all())
+        idx, count = split_file_indices(len(arrays), comm.rank, comm.size)
+        self.assertIsInstance(load_array, ht.DNDarray)
+        self.assertEqual(load_array.dtype, ht.float64)
+        self.assertEqual(load_array.split, 1)
+        self.assertEqual(load_array.lshape, np.concatenate(arrays[idx : idx + count], 1).shape)
+        np.testing.assert_array_equal(load_array.numpy(), np.concatenate(arrays, 1))
+        comm.Barrier()
 
     def test_load_npy_bad_shard(self):
         """An invalid file stops every rank before array assembly."""

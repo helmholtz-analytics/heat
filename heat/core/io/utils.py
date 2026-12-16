@@ -375,7 +375,7 @@ def load_from_folder(
     if split is None and array_comm.is_distributed():
         raise ValueError("split=None is only supported on a single process")
 
-    def read_local() -> torch.Tensor:
+    with collective_errors(array_comm):
         # os.listdir does not guarantee the same order on every process
         file_list = sorted(file for file in os.listdir(path) if fnmatch.fnmatch(file, pattern))
         n_files = len(file_list)
@@ -386,16 +386,8 @@ def load_from_folder(
 
         idx, n_for_procs = split_file_indices(n_files, array_comm.rank, array_comm.size)
         arrays = [reader(os.path.join(path, file)) for file in file_list[idx : idx + n_for_procs]]
-        return torch.from_numpy(np.concatenate(arrays, split))
+        larray = torch.from_numpy(np.concatenate(arrays, split))
 
-    larray = None
-    error = None
-    try:
-        larray = read_local()
-    except Exception as exc:  # noqa: BLE001
-        error = exc
-    propagate_failure(array_comm, array_comm.rank + 1 if error is not None else 0, error)
-    assert larray is not None
     return factories.array(
         larray,
         dtype=dtype,

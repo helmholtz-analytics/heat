@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 import heat as ht
+from heat.core.io.utils import split_file_indices
 
 from ._base import IOTestCase
 
@@ -27,26 +28,16 @@ class TestCSVFolder(IOTestCase):
         import pandas as pd
 
         csv_path, tmpdir = self.get_tmpdir()
-
-        if ht.MPI_WORLD.rank == 0:
-            nplist = []
-            npdroplist = []
-            for i in range(0, ht.MPI_WORLD.size * 5 + 1):
-                a = np.random.randint(100, size=(5))
-                b = np.random.randint(100, size=(5))
-                c = np.random.randint(100, size=(5))
-
-                data = {"A": a, "B": b, "C": c}
-                data2 = {"B": b, "C": c}
-                df = pd.DataFrame(data)  # noqa F821
-                df2 = pd.DataFrame(data2)  # noqa F821
-                nplist.append(df.to_numpy())
-                npdroplist.append(df2.to_numpy())
-                df.to_csv((os.path.join(csv_path, f"csv_test_{i:06d}.csv")), index=False)
-
-            nparray = np.concatenate(nplist)
-            npdroparray = np.concatenate(npdroplist)
-        ht.MPI_WORLD.Barrier()
+        comm = ht.MPI_WORLD
+        # every rank generates the same files, so that each can check the result
+        rng = np.random.default_rng(42)
+        arrays = [rng.integers(100, size=(5, 3)) for _ in range(comm.size * 5 + 1)]
+        if comm.rank == 0:
+            for i, x in enumerate(arrays):
+                pd.DataFrame(x, columns=["A", "B", "C"]).to_csv(
+                    os.path.join(csv_path, f"csv_test_{i:06d}.csv"), index=False
+                )
+        comm.Barrier()
 
         def delete_first_col(dataf):
             dataf.drop(dataf.columns[0], axis=1, inplace=True)
@@ -58,16 +49,20 @@ class TestCSVFolder(IOTestCase):
         )
         load_array_float = ht.load_csv_from_folder(csv_path, dtype=ht.float32, split=0)
 
-        load_array_npy = load_array.numpy()
-        load_func_array_npy = load_func_array.numpy()
-
-        self.assertIsInstance(load_array, ht.DNDarray)
-        self.assertEqual(load_array.dtype, ht.int32)
-        self.assertEqual(load_array_float.dtype, ht.float32)
-
-        if ht.MPI_WORLD.rank == 0:
-            self.assertTrue((load_array_npy == nparray).all())
-            self.assertTrue((load_func_array_npy == npdroparray).all())
+        idx, count = split_file_indices(len(arrays), comm.rank, comm.size)
+        expected = np.concatenate(arrays)
+        cases = (
+            (load_array, ht.int32, expected),
+            (load_func_array, ht.int32, expected[:, 1:]),
+            (load_array_float, ht.float32, expected),
+        )
+        for loaded, dtype, values in cases:
+            self.assertIsInstance(loaded, ht.DNDarray)
+            self.assertEqual(loaded.dtype, dtype)
+            self.assertEqual(loaded.split, 0)
+            self.assertEqual(loaded.lshape, (5 * count, values.shape[1]))
+            np.testing.assert_array_equal(loaded.numpy(), values)
+        comm.Barrier()
 
     def test_load_multiple_csv_exception(self):
 

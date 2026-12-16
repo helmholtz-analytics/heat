@@ -7,6 +7,7 @@ level, so that ``import heat`` does not pay for it.
 
 from __future__ import annotations
 
+import functools
 import warnings
 
 import os
@@ -520,22 +521,32 @@ def load_csv_from_folder(
     if (func is not None) and not callable(func):
         raise TypeError("func needs to be a callable function or None")
 
-    pandas = require_dependency("pandas")
-
-    def reader(file_path: str) -> np.ndarray:
-        frame = pandas.read_csv(file_path)
-        return np.asarray(func(frame) if func is not None else frame)
-
+    require_dependency("pandas")
     return load_from_folder(
         path,
         pattern="*.csv",
-        reader=reader,
+        reader=functools.partial(_read_csv_frame, func=func),
         format_name=".csv",
         dtype=dtype,
         split=split,
         device=device,
         comm=comm,
     )
+
+
+def _read_csv_frame(path: str, func: Optional[Callable[[Any], Any]]) -> np.ndarray:
+    """
+    Reads one CSV file with :func:`pandas.read_csv`, applying ``func`` to the frame if given.
+
+    Parameters
+    ----------
+    path : str
+        Path to the CSV file.
+    func : Callable, optional
+        Applied to the :class:`pandas.DataFrame`; must return a ``DataFrame``.
+    """
+    frame = require_dependency("pandas").read_csv(path)
+    return np.asarray(func(frame) if func is not None else frame)
 
 
 register_format("csv", EXTENSIONS, loader=load_csv, saver=save_csv)
