@@ -1,6 +1,8 @@
 """Tests for reading and writing CSV files."""
 
+import contextlib
 import fnmatch
+import itertools
 import os
 import random
 import shutil
@@ -9,6 +11,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Iterable
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -111,6 +114,68 @@ class TestCSV(IOTestCase):
                 np.testing.assert_array_equal(loaded.numpy(), expected)
         ht.MPI_WORLD.Barrier()
 
+    def test_load_csv_split_0_matches_loadtxt(self):
+        """Row-wise loading agrees with ``np.loadtxt`` for any line ending and file length.
+
+        Covers ``\\r\\n`` on several processes (#2756), files with fewer lines than
+        processes (#2755), header lines spanning several byte ranges, and empty lines.
+        """
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        cases = itertools.product(("\n", "\r\n", "\r"), (1, 2, 3, 8), (0, 2), (False, True))
+        for ending, n_rows, header_lines, blank in cases:
+            with self.subTest(ending=repr(ending), rows=n_rows, header=header_lines, blank=blank):
+                expected = np.arange(3 * n_rows, dtype=np.float32).reshape((n_rows, 3)) / 4 - 1
+                lines = [f"header line {i}, " * 4 for i in range(header_lines)]
+                for row in expected:
+                    lines.append(",".join(str(value) for value in row))
+                    if blank:
+                        lines.append("")
+                path = os.path.join(folder, f"{len(ending)}_{n_rows}_{header_lines}_{blank}.csv")
+                if comm.rank == 0:
+                    with open(path, "w", newline="") as handle:
+                        handle.write(ending.join(lines) + ending)
+                comm.Barrier()
+
+                loaded = ht.load_csv(path, header_lines=header_lines, split=0)
+                reference = np.loadtxt(path, delimiter=",", skiprows=header_lines, ndmin=2)
+                _, lshape, _ = comm.chunk(reference.shape, 0)
+                self.assertEqual(loaded.split, 0)
+                self.assertEqual(loaded.shape, reference.shape)
+                self.assertEqual(loaded.lshape, lshape)
+                np.testing.assert_array_equal(loaded.numpy(), reference.astype(np.float32))
+        comm.Barrier()
+
+    def test_load_csv_split_0_without_final_line_break(self):
+        """The last line is read up to the end of the file."""
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        path = os.path.join(folder, "unterminated.csv")
+        if comm.rank == 0:
+            with open(path, "w", newline="") as handle:
+                handle.write("1,2\r\n3,4\r\n5,6")
+        comm.Barrier()
+        loaded = ht.load_csv(path, split=0)
+        expected = np.array([[1, 2], [3, 4], [5, 6]], dtype=np.float32)
+        _, lshape, _ = comm.chunk(expected.shape, 0)
+        self.assertEqual(loaded.split, 0)
+        self.assertEqual(loaded.lshape, lshape)
+        np.testing.assert_array_equal(loaded.numpy(), expected)
+        comm.Barrier()
+
+    def test_load_csv_split_0_parse_error_raises_on_every_rank(self):
+        """A line that cannot be parsed on one process raises on all of them."""
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        path = os.path.join(folder, "broken.csv")
+        if comm.rank == 0:
+            with open(path, "w") as handle:
+                handle.write("1,2\n" * 4 * comm.size + "x,2\n")
+        comm.Barrier()
+        with self.assertRaisesRegex(ValueError, "could not convert"):
+            ht.load_csv(path, split=0)
+        comm.Barrier()
+
     def test_save_csv_comm_keeps_its_position(self):
         """``comm`` stays between ``encoding`` and ``truncate`` in the positional order."""
         folder, tmpdir = self.get_tmpdir()
@@ -153,6 +218,24 @@ class TestCSV(IOTestCase):
                 self.assertEqual([len(field.split(".")[1]) for field in fields], [digits] * 4)
                 np.testing.assert_array_equal([float(field) for field in fields], values.ravel())
         ht.MPI_WORLD.Barrier()
+
+    def test_save_csv_local_format_error_raises_on_every_rank(self):
+        """A formatting failure on the last process raises on all of them, without a hang."""
+        folder, tmpdir = self.get_tmpdir()
+        comm = ht.MPI_WORLD
+        path = os.path.join(folder, "failing.csv")
+        data = ht.arange(4 * comm.size, split=0)
+        # cached now, so that the patch below can only hit the formatting of the rows
+        data.counts_displs()
+        failing = comm.rank == comm.size - 1
+        with (
+            patch.object(torch.Tensor, "tolist", side_effect=RuntimeError("format failed"))
+            if failing
+            else contextlib.nullcontext()
+        ):
+            with self.assertRaisesRegex(RuntimeError, "format failed"):
+                ht.save_csv(data, path)
+        comm.Barrier()
 
     def test_save_csv_exception(self):
         """Invalid argument types and split axes are rejected before writing."""

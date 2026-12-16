@@ -13,7 +13,7 @@ import warnings
 import os
 from functools import reduce
 from math import log10
-from typing import Any, Callable, Iterable, List, Optional, Type, Union
+from typing import Any, Callable, Iterable, List, Optional, Tuple, Type, Union
 
 import numpy as np
 import torch
@@ -21,13 +21,18 @@ import torch
 from .. import factories
 from .. import types
 from .._config import is_installed, require_dependency
-from ..communication import Communication, MPI
+from ..communication import Communication, MPI, MPICommunication
 from ..devices import Device
 from ..dndarray import DNDarray
 from ..statistics import max as smax, min as smin
 from ..types import datatype
 from ._registry import register_format, supports
-from .utils import load_from_folder, sanitize_load_args, sanitize_save_args
+from .utils import (
+    collective_errors,
+    load_from_folder,
+    sanitize_load_args,
+    sanitize_save_args,
+)
 
 __all__ = ["load_csv", "save_csv", "supports_pandas"]
 if is_installed("pandas"):
@@ -83,12 +88,19 @@ def load_csv(
     TypeError
         If any of the input parameters are not of correct type.
     ValueError
-        If ``split`` is not one of ``None``, 0 or 1.
+        If ``split`` is not one of ``None``, 0 or 1, a value cannot be parsed as a number,
+        or the rows do not all have the same number of values. With ``split=0`` a failure
+        on any process raises on every process.
 
     See Also
     --------
     :func:`save_csv` : Saves data to a CSV file.
     :func:`load_csv_from_folder` : Loads multiple .csv files into one DNDarray.
+
+    Notes
+    -----
+    With ``split=0``, lines may end in ``\\n``, ``\\r\\n`` or ``\\r``, and empty lines are
+    skipped.
 
     Examples
     --------
@@ -125,151 +137,119 @@ def load_csv(
     device, comm = sanitize_load_args(path, split, device, comm)
     dtype = types.canonical_heat_type(dtype)
 
+    match split:
+        case None:
+            return _load_csv_split_none(path, header_lines, sep, dtype, device, comm)
+        case 0:
+            return _load_csv_split_0(path, header_lines, sep, dtype, encoding, device, comm)
+        case _:
+            return _load_csv_split_1(path, header_lines, sep, dtype, device, comm)
+
+
+def _load_csv_split_none(
+    path: str,
+    header_lines: int,
+    sep: str,
+    dtype: Type[datatype],
+    device: Device,
+    comm: MPICommunication,
+) -> DNDarray:
+    """Reads the whole CSV file on every process, see :func:`load_csv`."""
+    with open(path) as f:
+        data = f.readlines()[header_lines:]
+    result: List[List[float]] = []
+    for line in data:
+        values = line.replace("\n", "").replace("\r", "").split(sep)
+        result.append([float(val) for val in values])
+    return factories.array(result, dtype=dtype, split=None, device=device, comm=comm)
+
+
+def _load_csv_split_0(
+    path: str,
+    header_lines: int,
+    sep: str,
+    dtype: Type[datatype],
+    encoding: str,
+    device: Device,
+    comm: MPICommunication,
+) -> DNDarray:
+    """
+    Reads a CSV file distributed by rows, see :func:`load_csv`.
+
+    The file is cut into one byte range per process, and every process parses the lines
+    that start in its range. A line starts at the beginning of the file, after ``\\n``, and
+    after a ``\\r`` that is not followed by ``\\n``. Reading the byte before its range too
+    lets every process find its line starts on its own. A process whose range holds no line
+    start gets an empty shard.
+    """
     file_size = os.stat(path).st_size
-    rank = comm.rank
-    size = comm.size
+    counts, displs, _ = comm.counts_displs_shape((file_size, 1), 0)
+    begin = displs[comm.rank]
+    end = begin + counts[comm.rank]
 
-    if split is None:
-        with open(path) as f:
-            data = f.readlines()
-            data = data[header_lines:]
-            result: List[List[float]] = []
-            for line in data:
-                values = line.replace("\n", "").replace("\r", "").split(sep)
-                result.append([float(val) for val in values])
-            resulting_tensor = factories.array(
-                result, dtype=dtype, split=split, device=device, comm=comm
-            )
-
-    elif split == 0:
-        counts, displs, _ = comm.counts_displs_shape((file_size, 1), 0)
-        # in case lines are terminated with '\r\n' we need to skip 2 bytes later
-        lineter_len = 1
-        # Read a chunk of bytes and count the linebreaks
+    with collective_errors(comm):
         with open(path, "rb") as f:
-            f.seek(displs[rank], 0)
-            line_starts: List[int] = []
-            r = f.read(counts[rank])
-            for pos, byte in enumerate(r):
-                if chr(byte) == "\n":
-                    # Check if it is part of '\r\n'
-                    if chr(r[pos - 1]) != "\r":
-                        line_starts.append(pos + 1)
-                elif chr(byte) == "\r":
-                    # check if file line is terminated by '\r\n'
-                    if pos + 1 < len(r) and chr(r[pos + 1]) == "\n":
-                        line_starts.append(pos + 2)
-                        lineter_len = 2
-                    else:
-                        line_starts.append(pos + 1)
+            f.seek(max(begin - 1, 0))
+            # a line break in front of the file makes its first byte a line start
+            chunk = (b"" if begin else b"\n") + f.read(end - max(begin - 1, 0))
+    buffer = np.frombuffer(chunk, dtype=np.uint8)
+    before, at = buffer[:-1], buffer[1:]
+    is_start = (before == ord("\n")) | ((before == ord("\r")) & (at != ord("\n")))
+    starts = (np.flatnonzero(is_start) + begin).tolist()
 
-            if rank == 0:
-                line_starts = [0] + line_starts
+    # first line start of every process, -1 if it has none, and its number of line starts
+    firsts = comm.allgather((starts[0] if starts else -1, len(starts)))
+    skipped = header_lines - sum(count for _, count in firsts[: comm.rank])
+    starts = starts[max(skipped, 0) :]
+    # the last local line ends where the next process holding a line start begins its first
+    stop = next((first for first, _ in firsts[comm.rank + 1 :] if first >= 0), file_size)
 
-            # Find the correct starting point
-            total_lines = torch.empty(size, dtype=torch.int32)
-            comm.Allgather(torch.tensor([len(line_starts)], dtype=torch.int32), total_lines)
+    rows: List[List[float]] = []
+    with collective_errors(comm):
+        if starts:
+            with open(path, "rb") as f:
+                f.seek(end)
+                text = chunk[starts[0] - begin + 1 :] + f.read(stop - end)
+            bounds = [start - starts[0] for start in starts] + [len(text)]
+            for line_begin, line_end in zip(bounds[:-1], bounds[1:]):
+                # a line ends with its own terminator, if any, so mixed endings work too
+                line = text[line_begin:line_end].rstrip(b"\r\n").decode(encoding)
+                if line:
+                    rows.append([float(val) for val in line.split(sep)])
+        local = torch.tensor(rows, dtype=dtype.torch_type(), device=device.torch_device)
 
-            cumsum = total_lines.cumsum(dim=0).tolist()
-            start = next(i for i in range(size) if cumsum[i] > header_lines)
-            if rank < start:
-                line_starts = []
-            if rank == start:
-                rem = header_lines - (0 if start == 0 else cumsum[start - 1])
-                line_starts = line_starts[rem:]
+    columns = comm.allreduce(local.shape[1] if rows else 0, op=MPI.MAX)
+    if not rows:
+        local = local.reshape((0, columns))
+    data = factories.array(local, is_split=0, device=device, comm=comm)
+    data.balance_()
+    return data
 
-            # Determine the number of columns that each line consists of
-            if len(line_starts) > 1:
-                columns = 1
-                for li in r[line_starts[0] : line_starts[1]]:
-                    if chr(li) == sep:
-                        columns += 1
-            else:
-                columns = 0
 
-            max_columns = torch.tensor([columns], dtype=torch.int32)
-            comm.Allreduce(MPI.IN_PLACE, max_columns, MPI.MAX)
-            columns = int(max_columns.item())
+def _load_csv_split_1(
+    path: str,
+    header_lines: int,
+    sep: str,
+    dtype: Type[datatype],
+    device: Device,
+    comm: MPICommunication,
+) -> DNDarray:
+    """Reads a CSV file distributed by columns, see :func:`load_csv`."""
+    local_rows: List[List[float]] = []
+    with open(path) as f:
+        for _ in range(header_lines):
+            f.readline()
+        line = f.readline()
+        row = [float(val) for val in line.replace("\n", "").replace("\r", "").split(sep)]
+        rows = len(row)
 
-            # Share how far the processes need to reed in their last line
-            last_line = file_size
-            if size - start > 1:
-                if rank == start:
-                    next_first_line = torch.empty(1, dtype=torch.int32)
-                    comm.Recv(next_first_line, source=rank + 1)
-                    last_line = int(next_first_line.item())
-                elif rank == size - 1:
-                    first_line = torch.tensor(displs[rank] + line_starts[0] - 1, dtype=torch.int32)
-                    comm.Send(first_line, dest=rank - 1)
-                elif start < rank < size - 1:
-                    next_first_line = torch.empty(1, dtype=torch.int32)
-                    first_line = torch.tensor(displs[rank] + line_starts[0] - 1, dtype=torch.int32)
-                    comm.Send(first_line, dest=rank - 1)
-                    comm.Recv(next_first_line, source=rank + 1)
-                    last_line = int(next_first_line.item())
-
-            # Create empty tensor and iteratively fill it with the values
-            local_shape = (len(line_starts), columns)
-            actual_length = 0
-            local_tensor = torch.empty(
-                local_shape, dtype=dtype.torch_type(), device=device.torch_device
-            )
-
-            for ind, start in enumerate(line_starts):
-                if ind == len(line_starts) - 1:
-                    f.seek(displs[rank] + start, 0)
-                    raw_line = f.read(last_line - displs[rank] - start)
-                else:
-                    raw_line = r[start : line_starts[ind + 1] - lineter_len]
-                # Decode byte array
-                line = raw_line.decode(encoding)
-                if len(line) > 0:
-                    sep_values = [float(val) for val in line.split(sep)]
-                    local_tensor[actual_length] = torch.tensor(sep_values, dtype=dtype.torch_type())
-                    actual_length += 1
-
-        # In case there are some empty lines in the csv file
-        local_tensor = local_tensor[:actual_length]
-
-        total_actual_lines = torch.tensor(
-            actual_length, dtype=torch.int64, device=local_tensor.device
-        )
-        comm.Allreduce(MPI.IN_PLACE, total_actual_lines, MPI.SUM)
-
-        gshape = (int(total_actual_lines.item()), columns)
-
-        resulting_tensor = DNDarray(
-            local_tensor,
-            gshape=gshape,
-            dtype=dtype,
-            split=0,
-            device=device,
-            comm=comm,
-            balanced=None,
-        )
-        resulting_tensor.balance_()
-
-    elif split == 1:
-        local_rows: List[List[float]] = []
-
-        with open(path) as f:
-            for i in range(header_lines):
-                f.readline()
-            line = f.readline()
+        chunk, displs, _ = comm.counts_displs_shape((1, rows), 1)
+        local_rows.append(row[displs[comm.rank] : displs[comm.rank] + chunk[comm.rank]])
+        # Read file line by line till EOF reached
+        for line in iter(f.readline, ""):
             row = [float(val) for val in line.replace("\n", "").replace("\r", "").split(sep)]
-            rows = len(row)
-
-            chunk, displs, _ = comm.counts_displs_shape((1, rows), 1)
-            local_rows.append(row[displs[rank] : displs[rank] + chunk[rank]])
-            # Read file line by line till EOF reached
-            for line in iter(f.readline, ""):
-                row = [float(val) for val in line.replace("\n", "").replace("\r", "").split(sep)]
-                local_rows.append(row[displs[rank] : displs[rank] + chunk[rank]])
-        resulting_tensor = factories.array(
-            local_rows, dtype=dtype, is_split=1, device=device, comm=comm
-        )
-
-    return resulting_tensor
+            local_rows.append(row[displs[comm.rank] : displs[comm.rank] + chunk[comm.rank]])
+    return factories.array(local_rows, dtype=dtype, is_split=1, device=device, comm=comm)
 
 
 def save_csv(
@@ -322,6 +302,11 @@ def save_csv(
     --------
     :func:`load_csv` : Loads data from a CSV file.
 
+    Notes
+    -----
+    A failure while formatting or writing on any process raises on every process. The file
+    may then be partially written.
+
     Examples
     --------
     >>> x = ht.arange(6, split=0).reshape((3, 2), new_split=0)
@@ -341,26 +326,15 @@ def save_csv(
     if data.split not in [None, 0, 1]:
         raise ValueError(f"split must be in [None, 0, 1], but is {data.split}")
 
+    header = "".join(
+        line if line.endswith("\n") else line + "\n" for line in header_lines or ()
+    ).encode(encoding)
+
     if os.path.exists(path) and truncate:
-        if data.comm.rank == 0:
-            os.truncate(path, 0)
         # avoid truncating and writing at the same time
-        data.comm.handle.Barrier()
-
-    amode = MPI.MODE_WRONLY | MPI.MODE_CREATE
-    csv_out = MPI.File.Open(data.comm.handle, path, amode)
-
-    # will be needed as an additional offset later
-    hl_displacement = 0
-    if header_lines is not None:
-        hl_displacement = sum(len(hl) for hl in header_lines)
-        # count additions everywhere, but write only on rank 0, avoiding reduce op to share final hl_displacement
-        for hl in header_lines:
-            if not hl.endswith("\n"):
-                hl = hl + "\n"
-                hl_displacement = hl_displacement + 1
-            if data.comm.rank == 0 and header_lines:
-                csv_out.Write(hl.encode(encoding))
+        with collective_errors(data.comm):
+            if data.comm.rank == 0:
+                os.truncate(path, 0)
 
     # formatting and element width
     data_min = smin(data).item()  # at least min is used twice, so cache it here
@@ -395,7 +369,7 @@ def save_csv(
     if len(data.shape) > 1:
         row_width = data.shape[1] * (item_size + 1)
 
-    offset = hl_displacement  # all splits
+    offset = len(header)  # all splits
     if data.split == 0:
         _, displs = data.counts_displs()
         offset = offset + displs[data.comm.rank] * row_width
@@ -403,31 +377,31 @@ def save_csv(
         _, displs = data.counts_displs()
         offset = offset + displs[data.comm.rank] * (item_size + 1)
 
-    for i in range(data.lshape[0]):
-        # if lshape is of the form (x,), then there will only be a single element per row
-        if len(data.lshape) == 1:
-            row = fmt % (data.larray[i])
-        else:
-            if data.lshape[1] == 0:
-                break
-            row = sep.join(fmt % (item) for item in data.larray[i])
+    # Format all local rows before opening the file: MPI.File.Open and Close are collective,
+    # so a formatting error must not leave the other processes waiting in them.
+    rows: List[Tuple[int, bytes]] = []
+    with collective_errors(data.comm):
+        if (data.split is not None or data.comm.rank == 0) and data.larray.numel() > 0:
+            last = data.split != 1 or displs[data.comm.rank] + data.lshape[1] == data.shape[1]
+            for i, values in enumerate(data.larray.tolist()):
+                # if lshape is of the form (x,), then there will only be a single element per row
+                if data.ndim == 1:
+                    row = fmt % values
+                else:
+                    row = sep.join(fmt % value for value in values)
+                row = row + ("\n" if last else sep)
+                rows.append((offset + i * row_width, row.encode("utf-8")))
 
-        if (
-            data.split is None
-            or data.split == 0
-            or displs[data.comm.rank] + data.lshape[1] == data.shape[1]
-        ):
-            row = row + "\n"
-        else:
-            row = row + sep
-
-        if data.split is not None or data.comm.rank == 0:
-            csv_out.Write_at(offset, row.encode("utf-8"))
-
-        offset = offset + row_width
-
-    csv_out.Close()
-    data.comm.handle.Barrier()
+    csv_out = MPI.File.Open(data.comm.handle, path, MPI.MODE_WRONLY | MPI.MODE_CREATE)
+    try:
+        with collective_errors(data.comm):
+            if data.comm.rank == 0 and header:
+                csv_out.Write_at(0, header)
+            for row_offset, row_bytes in rows:
+                csv_out.Write_at(row_offset, row_bytes)
+    finally:
+        csv_out.Close()
+    data.comm.Barrier()
 
 
 def supports_pandas() -> bool:
