@@ -8,13 +8,12 @@ Python 3 imports are absolute. The library is only resolved on first use anyway,
 from __future__ import annotations
 
 import os
-import fnmatch
 import glob
 import math
 import operator
 import warnings
 from functools import reduce
-from typing import Any, Iterable, Optional, Tuple, Union
+from typing import Any, Iterable, Optional, Tuple, Type, Union
 
 import numpy as np
 import torch
@@ -22,13 +21,19 @@ import torch
 from .. import factories
 from .. import types
 from .._config import is_installed, require_dependency
-from ..communication import Communication, MPI
+from ..communication import Communication
 from ..devices import Device
 from ..dndarray import DNDarray
 from ..stride_tricks import sanitize_axis
 from ..types import datatype
 from ._registry import register_format, supports
-from .utils import compose_slices, propagate_failure, sanitize_load_args, sanitize_save_args
+from .utils import (
+    collective_errors,
+    compose_slices,
+    sanitize_load_args,
+    sanitize_save_args,
+    split_file_indices,
+)
 
 __all__ = ["supports_zarr"]
 if is_installed("zarr"):
@@ -66,6 +71,7 @@ def load_zarr(
     device: Optional[Union[str, Device]] = None,
     comm: Optional[Communication] = None,
     slices: Union[None, slice, Iterable[Union[slice, None]]] = None,
+    dtype: Optional[Type[datatype]] = None,
     **kwargs: Any,
 ) -> DNDarray:
     """
@@ -95,6 +101,8 @@ def load_zarr(
     slices : slice or Iterable[slice or None], optional
         Load only the specified slices of the array, one per leading axis, instead of
         everything. ``None`` selects a whole axis.
+    dtype : datatype, optional
+        Data type of the resulting array. Defaults to the data type of the stored arrays.
     **kwargs : Any
         Additional arguments passed to :func:`zarr.open_array`. Not used when loading
         with a wildcard ``variable``.
@@ -120,6 +128,10 @@ def load_zarr(
     See Also
     --------
     :func:`save_zarr` : Saves data to a Zarr store.
+
+    Notes
+    -----
+    An error raised while reading on any process is raised on every process.
 
     Examples
     --------
@@ -147,7 +159,6 @@ def load_zarr(
     """
     zarr = require_dependency("zarr")
     device, comm = sanitize_load_args(path, split, device, comm)
-    torch_device = device.torch_device
 
     if not isinstance(slices, (slice, Iterable)) and slices is not None:
         raise TypeError(f"Slices Argument must be slice, tuple or None and not {type(slices)}")
@@ -157,9 +168,8 @@ def load_zarr(
             raise TypeError(f"Tuple values of slices must be slice or None, not {type(elem)}")
 
     store_path = os.path.join(path, variable) if variable else path
-
-    output_dtype = kwargs.pop("dtype", None)
-    torch_output_dtype = output_dtype.torch_type() if output_dtype else None
+    if dtype is not None:
+        dtype = types.canonical_heat_type(dtype)
 
     if variable and "*" in variable:
         # `variable` contains a wildcard pattern
@@ -172,105 +182,28 @@ def load_zarr(
                 "to concatenate along; pass split=<axis> explicitly"
             )
 
-        base_paths = sorted(glob.glob(store_path))
-
-        if not base_paths:
+        names = [os.path.relpath(p, start=path) for p in sorted(glob.glob(store_path))]
+        if not names:
             raise FileNotFoundError(
                 f"Zarr wildcard pattern '{variable}' did not match any arrays in store '{path}'"
             )
 
-        variable_paths = [os.path.relpath(p, start=path) for p in base_paths]
-
-        # each rank reads data from its assigned directories and concatenates locally
-
-        # determine which directories to open on rank
-        dummy_array = factories.empty((len(base_paths),), dtype=types.float32, comm=comm)
-        _, _, local_dir_slice = dummy_array.comm.chunk(
-            dummy_array.shape, rank=dummy_array.comm.rank, split=0
+        # each process reads its share of the arrays, rank 0 always gets at least one
+        first, count = split_file_indices(len(names), comm.rank, comm.size)
+        with collective_errors(comm):
+            group = zarr.open_group(path, mode="r")
+            tensors = [torch.from_numpy(group[name][:]) for name in names[first : first + count]]
+        # processes without arrays take shape and dtype of an empty shard from rank 0
+        shape, torch_dtype = comm.bcast(
+            (tensors[0].shape, tensors[0].dtype) if comm.rank == 0 else None, root=0
         )
-
-        # load data to torch tensors
-        local_tensors = []
-        for i, var_path in enumerate(variable_paths[local_dir_slice[0]]):
-            local_tensor = torch.from_numpy(zarr.open(path)[var_path][:])
-            if torch_output_dtype:
-                local_tensor = local_tensor.to(torch_output_dtype)
-            local_tensors.append(local_tensor)
-
-        # Have rank 0 determine the single-store shape and broadcast it to all ranks for sanitation
-        target_ndims = torch.zeros(1, dtype=torch.int32)
-        if dummy_array.comm.rank == 0:
-            if len(local_tensors) == 0:
-                raise ValueError(
-                    f"Zarr wildcard pattern '{variable}' did not match any arrays in store '{path}'"
-                )
-            # broadcast shape of first local tensor to allow sanitation on empty ranks
-            target_ndims = torch.tensor(local_tensors[0].ndim, dtype=torch.int32)
-        dummy_array.comm.Bcast(target_ndims, root=0)
-        n_dims = int(target_ndims.item())
-        # sanitize split axis
-        proxy_shape = (1,) * n_dims
-        split = sanitize_axis(proxy_shape, axis=split)
-
-        # prepare sorted list of all heat datatypes to convert them to integer for communication with MPI
-        all_heat_type_names = [dtype.__name__ for dtype in types.__get_all_heat_types()]
-        all_heat_type_names.sort()
-
-        # concatenate locally
-        if len(local_tensors) >= 1:
-            if len(local_tensors) == 1:
-                local_tensor = local_tensors[0]
+        split = sanitize_axis(shape, axis=split)
+        with collective_errors(comm):
+            if tensors:
+                local = torch.cat(tensors, dim=split)
             else:
-                local_tensor = torch.cat(local_tensors, dim=split if split is not None else 0)
-            empty_ranks = torch.tensor([0], dtype=torch.int32)
-            ht_type_code = all_heat_type_names.index(
-                types.canonical_heat_type(local_tensor.dtype).__name__
-            )
-        else:
-            # no local tensors i.e. no data assigned to rank
-            local_tensor = torch.empty((0,))
-            empty_ranks = torch.tensor([1], dtype=torch.int32)
-            # dummy dtype code
-            ht_type_code = -1
-        # check for empty ranks
-        dummy_array.comm.Allreduce(MPI.IN_PLACE, empty_ranks, op=MPI.SUM)
-        if empty_ranks.item() > 0:
-            # fix local shape and dtype of empty tensors, otherwise DNDarray construction will fail
-            # Rank 0 broadcasts the info to all other ranks
-            target_shape = torch.zeros((1, n_dims + 1), dtype=torch.int64)
-            if local_tensor.numel() > 0:
-                target_shape[0, :-1] = torch.tensor(local_tensor.shape, dtype=torch.int64)
-            # encode dtype as last entry
-            target_shape[0, -1] = ht_type_code
-            # share info about target shape and dtype
-            target_shapes = torch.zeros((dummy_array.comm.size, n_dims + 1), dtype=torch.int64)
-            dummy_array.comm.Allgather(target_shape, target_shapes)
-            if local_tensor.numel() == 0:
-                ht_type_code = int(target_shapes[0, -1].item())
-                target_shape = target_shapes[0, :-1].clone()
-                target_shape[split] = 0
-                ht_type = getattr(types, all_heat_type_names[ht_type_code])
-                local_tensor = torch.empty(tuple(target_shape.tolist()), dtype=ht_type.torch_type())
-            # discard dtype code column
-            target_shapes = target_shapes[:, :-1]
-            # calculate global array shape
-            out_gshape = target_shapes[0, :].clone()
-            out_gshape[split] = target_shapes[:, split].sum().item()
-            # wrap local tensors in DNDarray
-            dndarray = DNDarray(
-                local_tensor.to(device=torch_device),
-                gshape=tuple(out_gshape.tolist()),
-                dtype=output_dtype
-                if output_dtype
-                else types.canonical_heat_type(local_tensor.dtype),
-                split=split,
-                device=device,
-                comm=comm,
-                balanced=False,
-            )
-        else:
-            # all ranks are populated, create DNDarray directly
-            dndarray = factories.array(local_tensor, is_split=split, device=device, comm=comm)
+                local = torch.empty(shape[:split] + (0,) + shape[split + 1 :], dtype=torch_dtype)
+        dndarray = factories.array(local, dtype=dtype, is_split=split, device=device, comm=comm)
         dndarray.balance_()
         return dndarray
 
@@ -286,7 +219,8 @@ def load_zarr(
     user_slices = [elem if elem is not None else slice(None) for elem in requested]
     user_slices.extend([slice(None) for _ in range(abs(len(user_slices) - len(stored_shape)))])
 
-    dtype = types.canonical_heat_type(arr.dtype)
+    if dtype is None:
+        dtype = types.canonical_heat_type(arr.dtype)
     split = sanitize_axis(stored_shape, axis=split)
 
     shape = tuple(
@@ -301,7 +235,9 @@ def load_zarr(
         for user_slice, local_slice, length in zip(user_slices, local_slices, stored_shape)
     )
 
-    return factories.array(arr[read_slices], dtype=dtype, is_split=split, device=device, comm=comm)
+    with collective_errors(comm):
+        local = arr[read_slices]
+    return factories.array(local, dtype=dtype, is_split=split, device=device, comm=comm)
 
 
 def save_zarr(dndarray: DNDarray, path: str, overwrite: bool = False, **kwargs: Any) -> None:
@@ -335,8 +271,8 @@ def save_zarr(dndarray: DNDarray, path: str, overwrite: bool = False, **kwargs: 
 
     Notes
     -----
-    If a rank fails while writing, all participating ranks raise. The store may be
-    partially written.
+    If rank 0 fails to create the store, or any rank fails while writing, all ranks
+    raise. The store may then be partially written.
 
     Zarr functions by chunking the data, where a chunk is a file inside the store.
     The problem is that only one process writes to it at a time. Therefore when two
@@ -375,9 +311,8 @@ def save_zarr(dndarray: DNDarray, path: str, overwrite: bool = False, **kwargs: 
     rank = comm.rank
     counts, offsets = dndarray.counts_displs() if axis is not None else ((), ())
 
-    error = None
-    if rank == 0:
-        try:
+    with collective_errors(comm):
+        if rank == 0:
             if os.path.exists(path) and not overwrite:
                 raise RuntimeError("Given Path already exists.")
 
@@ -403,13 +338,8 @@ def save_zarr(dndarray: DNDarray, path: str, overwrite: bool = False, **kwargs: 
                 zarr_create_kwargs["chunks"] = chunks
 
             zarr.create(**zarr_create_kwargs)
-        except Exception as exc:  # noqa: BLE001
-            error = exc
 
-    propagate_failure(comm, 1 if error is not None else 0, error)
-    comm.Barrier()
-    error = None
-    try:
+    with collective_errors(comm):
         zarr_array = zarr.open(store=path, mode="r+", **kwargs)
 
         if axis is not None and counts[rank]:
@@ -418,10 +348,6 @@ def save_zarr(dndarray: DNDarray, path: str, overwrite: bool = False, **kwargs: 
             zarr_array[tuple(slices)] = dndarray.larray.cpu().numpy()
         elif axis is None and rank == 0:
             zarr_array[:] = dndarray.larray.cpu().numpy()
-    except Exception as exc:  # noqa: BLE001
-        error = exc
-    propagate_failure(comm, rank + 1 if error is not None else 0, error)
-    comm.Barrier()
 
 
 register_format(

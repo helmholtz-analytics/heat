@@ -1,5 +1,6 @@
 """Tests for ``heat.core.io.zarr`` behaviour that is specific to this module."""
 
+import contextlib
 import os
 import shutil
 import unittest
@@ -75,6 +76,25 @@ class TestZarr(TestCase):
         """Slicing more axes than the stored array has is an error."""
         with self.assertRaisesRegex(ValueError, "more arguments than the length"):
             ht.load_zarr(self.path, slices=(slice(None),) * 3)
+
+    def test_dtype_is_applied(self):
+        """``dtype`` casts the data, given positionally after ``slices`` or by keyword."""
+        expected = self.data[2:8].astype(np.int64)
+        for split in (None, 0, 1):
+            with self.subTest(split=split):
+                loaded = ht.load_zarr(self.path, None, split, None, None, slice(2, 8), ht.int64)
+                _, lshape, _ = ht.MPI_WORLD.chunk(expected.shape, split)
+                self.assertEqual(loaded.dtype, ht.int64)
+                self.assertEqual(loaded.split, split)
+                self.assertEqual(loaded.lshape, lshape)
+                np.testing.assert_array_equal(loaded.numpy(), expected)
+
+        loaded = ht.load(self.path, split=0, dtype=ht.int32)
+        _, lshape, _ = ht.MPI_WORLD.chunk(self.SHAPE, 0)
+        self.assertEqual(loaded.dtype, ht.int32)
+        self.assertEqual(loaded.split, 0)
+        self.assertEqual(loaded.lshape, lshape)
+        np.testing.assert_array_equal(loaded.numpy(), self.data.astype(np.int32))
 
     def test_wildcard_without_split_is_rejected(self):
         """Concatenating across files needs an axis, so the None default is an error."""
@@ -243,6 +263,40 @@ class TestZarrFormat(IOTestCase):
 
             ht.MPI_WORLD.Barrier()
 
+    def _write_parts(self, n_parts):
+        """Writes ``n_parts`` arrays ``PART_<i>/DATA`` of shape (3, 4), returns them concatenated."""
+        import zarr
+
+        parts = np.arange(12 * n_parts, dtype=np.int32).reshape((n_parts, 3, 4))
+        if ht.MPI_WORLD.rank == 0:
+            root = zarr.open_group(self.ZARR_NESTED_PATH, mode="w")
+            for i, part in enumerate(parts):
+                group = root.create_group(f"PART_{i:02d}")
+                array = group.create_array("DATA", shape=part.shape, dtype=part.dtype)
+                array[:] = part
+        ht.MPI_WORLD.Barrier()
+        return parts.reshape((-1, 4))
+
+    def test_load_zarr_wildcard_dtype(self):
+        """A wildcard load casts to ``dtype``, also on processes that read no array."""
+        expected = self._write_parts(max(1, ht.MPI_WORLD.size - 1))
+        loaded = ht.load_zarr(self.ZARR_NESTED_PATH, "PART_*/DATA", 0, dtype=ht.float32)
+        _, lshape, _ = ht.MPI_WORLD.chunk(expected.shape, 0)
+        self.assertEqual(loaded.dtype, ht.float32)
+        self.assertEqual(loaded.split, 0)
+        self.assertEqual(loaded.lshape, lshape)
+        np.testing.assert_array_equal(loaded.numpy(), expected.astype(np.float32))
+
+    def test_load_zarr_wildcard_unreadable_array_raises_on_every_rank(self):
+        """An array that the last process cannot read raises on all of them, without a hang."""
+        n_parts = ht.MPI_WORLD.size
+        self._write_parts(n_parts)
+        if ht.MPI_WORLD.rank == 0:
+            os.remove(os.path.join(self.ZARR_NESTED_PATH, f"PART_{n_parts - 1:02d}", "DATA", "zarr.json"))
+        ht.MPI_WORLD.Barrier()
+        with self.assertRaises(KeyError):
+            ht.load_zarr(self.ZARR_NESTED_PATH, "PART_*/DATA", split=0)
+
     def test_load_zarr_slice(self):
 
         import zarr
@@ -371,9 +425,13 @@ class TestZarrFormat(IOTestCase):
         np.testing.assert_array_equal(loaded.numpy(), expected)
 
     def test_save_zarr_creation_error(self):
-        """All ranks see a store creation failure before opening the store."""
+        """A store creation failure on rank 0 raises on every rank, without a hang (#2713)."""
         data = ht.arange(8, split=0)
-        with patch("zarr.create", side_effect=OSError("cannot create store")):
+        with (
+            patch("zarr.create", side_effect=OSError("cannot create store"))
+            if ht.MPI_WORLD.rank == 0
+            else contextlib.nullcontext()
+        ):
             with self.assertRaisesRegex(OSError, "cannot create store"):
                 data.save_zarr(self.ZARR_OUT_PATH)
 
