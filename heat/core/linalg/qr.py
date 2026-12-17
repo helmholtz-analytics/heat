@@ -224,9 +224,8 @@ def qr(
                 device=A.device,
                 comm=A.comm,
             )
-            r_cum = torch.cumsum(R.lshape_map[:, -2], 0).tolist()
-            r_start = 0 if R.comm.rank == 0 else r_cum[R.comm.rank - 1]
-            r_end = r_cum[R.comm.rank]
+            r_slice = R.comm.chunk(R.gshape, R.split)[2][R.split]
+            r_start, r_end = r_slice.start, r_slice.stop
 
             # Block-wise Gram-Schmidt orthogonalization, applied to groups of columns
             offset = 1 if A.shape[-1] <= A.shape[-2] else 2
@@ -262,7 +261,7 @@ def qr(
                 del Qnew, Rnew
 
             if mode == "reduced":
-                Q = A_copy[..., :, :k_out] if k_out < A.shape[-1] else A_copy
+                Q = A_copy[..., :, :k_out].copy() if k_out < A.shape[-1] else A_copy
                 return QR(Q, R)
             else:
                 return QR(None, R)
