@@ -290,6 +290,25 @@ DNDarray.modf: Callable[
 DNDarray.modf.__doc__ = modf.__doc__
 
 
+def __round_scaled(
+    tensor: torch.Tensor, decimals: int, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """
+    Round ``tensor`` to ``decimals`` places by scaling, as ``torch.round(..., decimals=...)`` does, without
+    modifying ``tensor``. Used where torch has no kernel for the ``decimals`` overload.
+    """
+    # this module defines its own abs(), so take the magnitude of decimals by hand
+    if decimals > 0:
+        scale = 10.0**decimals
+        rounded = torch.round(tensor * scale) / scale
+    else:
+        scale = 10.0 ** (-decimals)
+        rounded = torch.round(tensor / scale) * scale
+    if out is None:
+        return rounded
+    return out.copy_(rounded)
+
+
 def round(
     x: DNDarray,
     decimals: int = 0,
@@ -328,13 +347,13 @@ def round(
     if dtype is not None and not issubclass(dtype, datatype):
         raise TypeError("dtype must be a heat data type")
 
-    if decimals != 0:
-        x *= 10**decimals
-
-    rounded_values = _operations.__local_op(torch.round, x, out)
-
-    if decimals != 0:
-        rounded_values /= 10**decimals
+    if decimals == 0:
+        rounded_values = _operations.__local_op(torch.round, x, out)
+    elif x.larray.is_mps:
+        # torch.round(..., decimals=...) has no MPS kernel in older torch releases (e.g. 2.6)
+        rounded_values = _operations.__local_op(__round_scaled, x, out, decimals=decimals)
+    else:
+        rounded_values = _operations.__local_op(torch.round, x, out, decimals=decimals)
 
     if dtype is not None:
         rounded_values.larray = rounded_values.larray.type(dtype.torch_type())
