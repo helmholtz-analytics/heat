@@ -423,6 +423,12 @@ class TestFactories(TestCase):
     def test_array_is_split_mixed_dtypes(self):
         """Local slices with different dtypes must result in the same, promoted dtype on all ranks."""
         rank, size = self.get_rank(), self.get_size()
+
+        def assert_on_all_ranks(x, **checks):
+            # gather the names of failed checks from every rank, then assert collectively
+            failed = [name for name, ok in checks.items() if not ok]
+            self.assertEqual(x.comm.allgather(failed), [[]] * size)
+
         type_pairs = [
             (torch.int32, torch.float32),
             (torch.int64, torch.int16),
@@ -455,18 +461,23 @@ class TestFactories(TestCase):
                 # mismatch fails on every rank instead of hanging the other ranks)
                 dtypes = x.comm.allgather(x.dtype)
                 self.assertEqual(dtypes, [expected_dtype] * size)
-                self.assertEqual(x.larray.dtype, expected_dtype.torch_type())
-                self.assertEqual(x.split, is_split)
-                self.assertEqual(x.lshape, tuple(data.shape))
                 n_rows = 3 + 2 * (size - 1)
                 expected = np.arange(n_rows * 4).reshape(n_rows, 4)
                 local_expected = expected[offset : offset + local_rows]
                 if is_split == 1:
                     expected, local_expected = expected.T, local_expected.T
-                self.assertEqual(x.gshape, expected.shape)
-                # compare the local slice, then the global array (skipped on MPS, where
-                # numpy() of a distributed array returns zeros with a non-MPS-aware MPI)
-                np.testing.assert_array_equal(x.larray.cpu().numpy(), local_expected)
+                # per-rank checks are gathered before any further collective, so a
+                # failure on one rank fails on every rank instead of hanging the others
+                assert_on_all_ranks(
+                    x,
+                    larray_dtype=x.larray.dtype == expected_dtype.torch_type(),
+                    split=x.split == is_split,
+                    lshape=x.lshape == tuple(data.shape),
+                    gshape=x.gshape == expected.shape,
+                    local_values=np.array_equal(x.larray.cpu().numpy(), local_expected),
+                )
+                # compare the global array (skipped on MPS, where numpy() of a
+                # distributed array returns zeros with a non-MPS-aware MPI)
                 if not self.is_mps:
                     np.testing.assert_array_equal(x.numpy(), expected)
 
@@ -478,12 +489,17 @@ class TestFactories(TestCase):
         # copy=False with matching local dtypes still reuses the local buffer
         local = torch.arange(3 * rank, 3 * rank + 3, device=self.device.torch_device)
         x = ht.array(local, is_split=0, copy=False)
-        self.assertEqual(x.larray.data_ptr(), local.data_ptr())
-        self.assertEqual(x.dtype, ht.int64)
-        self.assertEqual(x.split, 0)
-        self.assertEqual(x.lshape, (3,))
-        self.assertEqual(x.gshape, (3 * size,))
-        np.testing.assert_array_equal(x.larray.cpu().numpy(), np.arange(3 * rank, 3 * rank + 3))
+        assert_on_all_ranks(
+            x,
+            data_ptr=x.larray.data_ptr() == local.data_ptr(),
+            dtype=x.dtype == ht.int64,
+            split=x.split == 0,
+            lshape=x.lshape == (3,),
+            gshape=x.gshape == (3 * size,),
+            local_values=np.array_equal(
+                x.larray.cpu().numpy(), np.arange(3 * rank, 3 * rank + 3)
+            ),
+        )
         if not self.is_mps:
             np.testing.assert_array_equal(x.numpy(), np.arange(3 * size))
 
