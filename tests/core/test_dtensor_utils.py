@@ -261,9 +261,20 @@ def test_try_dtensor_op_ready_error_and_memory_guards(monkeypatch):
     )
     assert utils.try_dtensor_op(torch.matmul, matrix, matrix, target_split=0, out_shape=(4, 4)) is None
 
-    # Insufficient free memory declines collectively
+    # Insufficient free memory declines collectively (2D and batched)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (16, 16))
     assert utils.try_dtensor_op(torch.matmul, matrix, matrix, target_split=0, out_shape=(4, 4)) is None
+
+    # Batched (1024, 128, 128) float32 split on axis 0 across 2 ranks needs 32 MiB per shard
+    batched = _array(comm, split=0, shape=(1024, 128, 128))
+    batched.dtype = SimpleNamespace(torch_type=lambda: SimpleNamespace(itemsize=4))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (16 * 1024 * 1024, 16 * 1024 * 1024))
+    assert (
+        utils.try_dtensor_op(
+            torch.matmul, batched, batched, target_split=0, out_shape=(1024, 128, 128)
+        )
+        is None
+    )
 
 
 def test_try_dtensor_op_happy_path_and_coordinated_failure(monkeypatch):

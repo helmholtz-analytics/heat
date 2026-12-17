@@ -599,7 +599,7 @@ def matmul(
         Use DTensor for eligible layouts that can multiply local shards without redistributing
         either operand, when each rank uses a distinct CUDA device and an application-owned
         PyTorch process group is already initialized and matches the MPI communicator.
-        Default is ``False``.
+        Must be set consistently across all ranks. Default is ``False``.
 
     Notes
     -----

@@ -2,6 +2,7 @@
 Internal utilities for bridging Heat DNDarrays and PyTorch DTensor.
 """
 
+import math
 import torch
 import warnings
 from typing import Optional, Sequence, Tuple, Union, Callable
@@ -206,13 +207,15 @@ def try_dtensor_op(
             return None
 
         if torch_op is torch.matmul and len(args) == 2:
-            m = args[0].gshape[-2]
-            n = args[1].gshape[-1]
-            elem_bytes = args[0].dtype.torch_type().itemsize
-            inner_split = (args[0].split == args[0].ndim - 1) or (args[1].split == args[1].ndim - 2)
-            needed_bytes = (
-                (m * n * elem_bytes) if inner_split else ((m * n * elem_bytes) // comm.size)
+            full_out_shape = (
+                out_shape
+                if out_shape is not None
+                else (*args[0].gshape[:-2], args[0].gshape[-2], args[1].gshape[-1])
             )
+            total_bytes = math.prod(full_out_shape) * args[0].dtype.torch_type().itemsize
+            inner_split = (args[0].split == args[0].ndim - 1) or (args[1].split == args[1].ndim - 2)
+            sharded_output = (target_split is not None) and not inner_split
+            needed_bytes = (total_bytes // comm.size) if sharded_output else total_bytes
             if needed_bytes > 0.8 * min_free_mem:
                 return None
 
