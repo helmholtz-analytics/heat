@@ -121,7 +121,7 @@ def _in_place_qr_with_q_only(A: DNDarray, procs_to_merge: int = 2) -> None:
 
                 if A.comm.rank > i:
                     # subtract the contribution of the current block of columns from the remaining columns
-                    R_loc = torch.transpose(Q_buf, -2, -1) @ A.larray
+                    R_loc = torch.transpose(torch.conj(Q_buf), -2, -1) @ A.larray
                     A.larray -= Q_buf @ R_loc
                     del R_loc, Q_buf
 
@@ -139,14 +139,14 @@ def polar(
     r_max: int = 8,
 ) -> Tuple[DNDarray, DNDarray]:
     """
-    Computes the so-called polar decomposition of the input 2D DNDarray ``A``, i.e., it returns the orthogonal matrix ``U`` and the symmetric, positive definite
+    Computes the so-called polar decomposition of the input 2D DNDarray ``A``, i.e., it returns the unitary/orthogonal matrix ``U`` and the Hermitian/symmetric, positive definite
     matrix ``H`` such that ``A = U @ H``.
 
     Input
     -----
     A : ht.DNDarray,
         The input matrix for which the polar decomposition is computed;
-        must be two-dimensional, of data type float32 or float64, and must have at least as many rows as columns.
+        must be two-dimensional, of data type float32, float64, complex64, or complex128, and must have at least as many rows as columns.
     r : int, optional, default: None
         The parameter r used in the Zolotarev-PD algorithm; if provided, must be an integer between 1 and 8 that divides the number of MPI processes.
         Higher values of r lead to faster convergence, but memory consumption is proportional to r.
@@ -183,14 +183,16 @@ def polar(
             f"Input ``A`` must have at least as many rows as columns, but has shape {A.shape}."
         )
 
-    # check if A is a real floating point matrix and choose tolerances tol accordingly
-    if A.dtype == types.float32:
+    # check if A is a real or complex floating point matrix and choose tolerances tol accordingly
+    if A.dtype in (types.float32, types.complex64):
         tol = 1.19e-7
-    elif A.dtype == types.float64:
+        real_dtype = types.float32
+    elif A.dtype in (types.float64, types.complex128):
         tol = 2.22e-16
+        real_dtype = types.float64
     else:
         raise TypeError(
-            f"Input ``A`` must be of data type float32 or float64 but has data type {A.dtype}"
+            f"Input ``A`` must be of data type float32, float64, complex64, or complex128 but has data type {A.dtype}"
         )
 
     # check if input for r is reasonable
@@ -226,7 +228,7 @@ def polar(
     if not A.is_distributed():
         U, s, vh = torch.linalg.svd(A.larray, full_matrices=False)
         U @= vh
-        H = vh.T @ torch.diag(s) @ vh
+        H = vh.conj().T @ torch.diag(s.to(vh.dtype)) @ vh
         if calcH:
             return factories.array(U, is_split=None, comm=A.comm), factories.array(
                 H, is_split=None, comm=A.comm
@@ -237,7 +239,7 @@ def polar(
     alpha = _estimate_largest_singularvalue(A).item()
 
     if condition_estimate <= 1.0:
-        kappa = condest(A).item()
+        kappa = condest(A).real.item()
     else:
         kappa = condition_estimate
 
@@ -276,7 +278,7 @@ def polar(
 
     # parameters and coefficients, see Ref. [1] for their meaning
     ell = 1.0 / kappa
-    c, a, Mhat = _compute_zolotarev_coefficients(r, ell, A.device, dtype=A.dtype)
+    c, a, Mhat = _compute_zolotarev_coefficients(r, ell, A.device, dtype=real_dtype)
 
     itmax = _zolopd_n_iterations(r, kappa)
     while it < itmax:
@@ -294,7 +296,7 @@ def polar(
             Q, R = qr(X)
             del R
             Q1 = Q[: A.shape[0], :].balance()
-            Q2 = Q[A.shape[0] :, :].transpose().balance()
+            Q2 = Q[A.shape[0] :, :].conj().T.balance()
             Q1Q2 = matmul(Q1, Q2)
             del Q1, Q2
             X = X[: A.shape[0], :].balance()
@@ -302,7 +304,7 @@ def polar(
         else:
             _in_place_qr_with_q_only(X)
             Q1 = X[: A.shape[0], :].balance()
-            Q2 = X[A.shape[0] :, :].transpose().balance()
+            Q2 = X[A.shape[0] :, :].conj().T.balance()
             del X
             Q1Q2 = matmul(Q1, Q2)
             del Q1, Q2
@@ -330,7 +332,7 @@ def polar(
             ell *= Mhat.item() * ellold
             if ell >= 1.0:
                 ell = 1.0 - tol
-            c, a, Mhat = _compute_zolotarev_coefficients(r, ell, A.device, dtype=A.dtype)
+            c, a, Mhat = _compute_zolotarev_coefficients(r, ell, A.device, dtype=real_dtype)
         else:
             if not silent:
                 if A.comm.rank == 0:
@@ -363,8 +365,8 @@ def polar(
 
     # postprocessing: compute H if requested
     if calcH:
-        H = matmul(U.T, A)
-        H = 0.5 * (H + H.T.resplit(H.split))
+        H = matmul(U.conj().T, A)
+        H = 0.5 * (H + H.conj().T.resplit(H.split))
         return U, H.resplit(A.split)
     else:
         return U

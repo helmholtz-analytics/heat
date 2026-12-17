@@ -16,7 +16,7 @@ from ..random import randn
 from ..devices import Device
 from ..manipulations import vstack, hstack, concatenate, diag, balance
 from .. import statistics
-from ..sanitation import sanitize_in_nd_realfloating
+from ..sanitation import sanitize_in
 
 
 __all__ = ["eigh"]
@@ -98,7 +98,7 @@ def _subspaceiteration(
         Q, _ = qr(X)
         Q_k = Q[:, :k].balance()
         Q_k_orth = Q[:, k:].balance()
-        E = (Q_k_orth.T @ A) @ Q_k
+        E = (Q_k_orth.conj().T @ A) @ Q_k
         Enorm = matrix_norm(E, ord="fro")
         if Enorm / Anorm < tol:
             # exit if success
@@ -158,7 +158,7 @@ def _eigh(
         orig_lsize = min(A.lshape_map[:, A.split])
 
     # now we handle the main case: Zolo-PD is used to reduce the problem to two independent problems
-    sigma = statistics.median(diag(A))
+    sigma = statistics.median(diag(A).real)
 
     U = polar.polar(
         A
@@ -174,7 +174,7 @@ def _eigh(
         silent,
         depth,
     )
-    A = V.T @ A @ V
+    A = V.conj().T @ A @ V
 
     if A.comm.rank == 0 and not silent:
         print(
@@ -221,13 +221,23 @@ def _eigh(
             V_local_larray = torch.hstack(
                 [
                     V_local_larray,
-                    torch.zeros(V_local_larray.shape[0], n - k, device=V_local.device.torch_device),
+                    torch.zeros(
+                        V_local_larray.shape[0],
+                        n - k,
+                        dtype=V_local_larray.dtype,
+                        device=V_local.device.torch_device,
+                    ),
                 ]
             )
         else:
             V_local_larray = torch.hstack(
                 [
-                    torch.zeros(V_local_larray.shape[0], k, device=V_local.device.torch_device),
+                    torch.zeros(
+                        V_local_larray.shape[0],
+                        k,
+                        dtype=V_local_larray.dtype,
+                        device=V_local.device.torch_device,
+                    ),
                     V_local_larray,
                 ]
             )
@@ -236,13 +246,23 @@ def _eigh(
             V_local_larray = torch.vstack(
                 [
                     V_local_larray,
-                    torch.zeros(n - k, V_local_larray.shape[1], device=V_local.device.torch_device),
+                    torch.zeros(
+                        n - k,
+                        V_local_larray.shape[1],
+                        dtype=V_local_larray.dtype,
+                        device=V_local.device.torch_device,
+                    ),
                 ]
             )
         else:
             V_local_larray = torch.vstack(
                 [
-                    torch.zeros(k, V_local_larray.shape[1], device=V_local.device.torch_device),
+                    torch.zeros(
+                        k,
+                        V_local_larray.shape[1],
+                        dtype=V_local_larray.dtype,
+                        device=V_local.device.torch_device,
+                    ),
                     V_local_larray,
                 ]
             )
@@ -266,16 +286,16 @@ def eigh(
     silent: bool = True,
 ) -> Tuple[DNDarray, DNDarray]:
     """
-    Computes the symmetric eigenvalue decomposition of a symmetric n x n - matrix A, provided as a DNDarray.
+    Computes the eigenvalue decomposition of a real symmetric or complex Hermitian n x n matrix A, provided as a DNDarray.
 
-    The function returns DNDarrays Lambda (shape (n,) with split = 0) and V (shape (n,n)) such that
-    A = V @ diag(Lambda) @ V^T, where Lambda contains the eigenvalues of A and V is an orthonormal matrix
+    The function returns DNDarrays Lambda (shape (n,) with split = 0, real dtype) and V (shape (n,n)) such that
+    A = V @ diag(Lambda) @ V^H, where Lambda contains the eigenvalues of A and V is a unitary/orthonormal matrix
     containing the corresponding eigenvectors as columns.
 
     Parameters
     ----------
     A : DNDarray
-        The input matrix. Must be symmetric.
+        The input matrix. Must be real symmetric or complex Hermitian (float32, float64, complex64, or complex128).
     r_max_zolopd : int, optional
         This is a hyperparameter for the computation of the polar decomposition via :func:`heat.linalg.polar` which is
         applied multiple times in this function. See the documentation of :func:`heat.linalg.polar` for more details on its
@@ -302,9 +322,13 @@ def eigh(
     sanitize_in(A)
     if A.ndim != 2:
         raise ValueError(f"Input matrix must be two-dimensional, but input shape was {A.shape}.")
+    if A.dtype not in (types.float32, types.float64, types.complex64, types.complex128):
+        raise TypeError(
+            f"Input DNDarray must be of data type float32, float64, complex64, or complex128, but is of type {A.dtype}."
+        )
     if A.shape[0] != A.shape[1]:
         raise ValueError(
-            f"Input matrix must be symmetric and, consequently, square, but input shape was {A.shape[0]} x {A.shape[1]}."
+            f"Input matrix must be symmetric/Hermitian and, consequently, square, but input shape was {A.shape[0]} x {A.shape[1]}."
         )
     if not isinstance(r_max_zolopd, int) or r_max_zolopd < 1 or r_max_zolopd > 8:
         raise ValueError(

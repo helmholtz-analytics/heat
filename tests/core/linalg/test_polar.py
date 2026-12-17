@@ -8,24 +8,37 @@ from heat.testing.basic_test import TestCase
 
 class TestZolopolar(TestCase):
     def _check_polar(self, A, U, H, dtypetol):
-        # check whether output has right type, shape and dtype
+        # check whether output has right type, shape, split, lshape, and dtype
+        comm = A.comm
+        expected_split = None if comm.size == 1 else A.split
         self.assertTrue(isinstance(U, ht.DNDarray))
         self.assertEqual(U.shape, A.shape)
+        self.assertEqual(U.split, expected_split)
+        self.assertEqual(
+            U.lshape, A.shape if expected_split is None else comm.chunk(A.shape, expected_split)[1]
+        )
         self.assertEqual(U.dtype, A.dtype)
         self.assertTrue(isinstance(H, ht.DNDarray))
         self.assertEqual(H.shape, (A.shape[1], A.shape[1]))
+        self.assertEqual(H.split, expected_split)
+        self.assertEqual(
+            H.lshape,
+            (A.shape[1], A.shape[1])
+            if expected_split is None
+            else comm.chunk((A.shape[1], A.shape[1]), expected_split)[1],
+        )
         self.assertEqual(H.dtype, A.dtype)
 
         # check whether output is correct
         A_np = A.numpy()
         U_np = U.numpy()
         H_np = H.numpy()
-        # U orthogonal
+        # U unitary/orthogonal
         self.assertTrue(
-            np.allclose(U_np.T @ U_np, np.eye(U_np.shape[1]), atol=dtypetol, rtol=dtypetol)
+            np.allclose(U_np.conj().T @ U_np, np.eye(U_np.shape[1]), atol=dtypetol, rtol=dtypetol)
         )
-        # H symmetric
-        self.assertTrue(np.allclose(H_np.T, H_np, atol=dtypetol, rtol=dtypetol))
+        # H Hermitian/symmetric
+        self.assertTrue(np.allclose(H_np.conj().T, H_np, atol=dtypetol, rtol=dtypetol))
         # H positive definite, i.e., eigenvalues > 0
         self.assertTrue((np.linalg.eigvalsh(H_np) > 0).all())
         # A = U H
@@ -112,3 +125,26 @@ class TestZolopolar(TestCase):
         H_np = U_np.T @ A.numpy()
         self.assertTrue(np.allclose(H_np.T, H_np, atol=1e-8, rtol=1e-8))
         self.assertTrue((np.linalg.eigvalsh(H_np) > 0).all())
+
+    def test_polar_complex(self):
+        if self.is_mps:
+            self.skipTest("Complex polar decomposition not tested on MPS")
+        for split in [None, 0, 1]:
+            for dtype, dtypetol in [(ht.complex64, 1e-3), (ht.complex128, 1e-6)]:
+                with self.subTest(split=split, dtype=dtype):
+                    A = ht.random.randn(40, 25, split=split, dtype=dtype)
+                    U, H = ht.polar(A)
+                    self._check_polar(A, U, H, dtypetol)
+                    U_only = ht.polar(A, calcH=False)
+                    self.assertEqual(U_only.split, None if A.comm.size == 1 else split)
+                    self.assertEqual(U_only.lshape, U.lshape)
+                    U_np = U_only.numpy()
+                    self.assertTrue(
+                        np.allclose(
+                            U_np.conj().T @ U_np, np.eye(U_np.shape[1]), atol=dtypetol, rtol=dtypetol
+                        )
+                    )
+        # exercise internal condition-number estimation on complex distributed input
+        A_cond = ht.random.randn(40, 25, split=0, dtype=ht.complex128)
+        U_cond, H_cond = ht.polar(A_cond, condition_estimate=0.5)
+        self._check_polar(A_cond, U_cond, H_cond, 1e-6)
