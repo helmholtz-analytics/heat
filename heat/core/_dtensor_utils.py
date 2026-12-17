@@ -86,11 +86,8 @@ def is_dtensor_eligible(*arrays) -> bool:
 
     first_comm = arrays[0].comm
     # Subcommunicators must use native MPI, without a collective on MPI_WORLD.
-    if (
-        first_comm != MPI_WORLD
-        or not first_comm.is_distributed()
-        or str(arrays[0].device)[:3] != "gpu"
-    ):
+    # Device checks stay below so mixed CPU/GPU ranks still enter allgather together.
+    if first_comm != MPI_WORLD or not first_comm.is_distributed():
         return False
 
     # Collect one small identifier per rank, never the distributed operands.
@@ -227,22 +224,47 @@ def try_dtensor_op(
     if not comm_handle.allreduce(int(mesh is not None), op=MPI.MIN):
         return None
 
+    dt_args = None
+    dt_res = None
+    exec_error: Optional[Exception] = None
     try:
         dt_args = [dndarray_to_dtensor(a, mesh) for a in args]
         dt_res = torch_op(*dt_args, **kwargs)
+    except Exception as e:
+        exec_error = e
 
+    # Agree on DTensor execution success before any rank enters redistribution or fallback.
+    if not comm_handle.allreduce(int(exec_error is None), op=MPI.MIN):
+        del dt_args, dt_res
+        if comm.rank == 0:
+            detail = f": {exec_error}" if exec_error is not None else "."
+            warnings.warn(
+                f"DTensor execution failed on at least one rank, falling back to MPI routine{detail}"
+            )
+        return None
+
+    result = None
+    conv_error: Optional[Exception] = None
+    try:
         final_shape = out_shape if out_shape is not None else tuple(dt_res.shape)
         result = dtensor_to_dndarray(dt_res, target_split, args[0], final_shape)
-
+    except Exception as e:
+        conv_error = e
+    finally:
         # Free python references to the DTensor graph immediately
         del dt_args, dt_res
 
-        # Release cached memory blocks back to driver if requested
-        if empty_cache and torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-        return result
-    except Exception as e:
+    if not comm_handle.allreduce(int(conv_error is None), op=MPI.MIN):
+        del result
         if comm.rank == 0:
-            warnings.warn(f"DTensor execution failed, falling back to MPI routine: {e}")
+            detail = f": {conv_error}" if conv_error is not None else "."
+            warnings.warn(
+                f"DTensor result conversion failed on at least one rank, falling back to MPI routine{detail}"
+            )
         return None
+
+    # Release cached memory blocks back to driver if requested
+    if empty_cache and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return result

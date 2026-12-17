@@ -577,7 +577,7 @@ def inv(a: DNDarray) -> DNDarray:
 
 
 def matmul(
-    a: DNDarray, b: DNDarray, allow_resplit: bool = False, allow_dtensor: bool = True
+    a: DNDarray, b: DNDarray, allow_resplit: bool = False, allow_dtensor: bool = False
 ) -> DNDarray:
     """
     Matrix multiplication of two ``DNDarrays``: ``a@b=c`` or ``A@B=c``.
@@ -599,7 +599,7 @@ def matmul(
         Use DTensor for eligible layouts that can multiply local shards without redistributing
         either operand, when each rank uses a distinct CUDA device and an application-owned
         PyTorch process group is already initialized and matches the MPI communicator.
-        Default is ``True``.
+        Default is ``False``.
 
     Notes
     -----
@@ -723,15 +723,18 @@ def matmul(
                 "Batched matrix-vector multiplication is not supported, try using expand_dims to make it a batched matrix-matrix multiplication."
             )
 
-    # Only use DTensor when the output shard can be computed from local operands.
+    # Only use DTensor when the output shard can be computed from local operands
+    # without dtype promotion or batch-dimension flattening.
     if (
         allow_dtensor
         and not vector_flag
         and batch_dim >= 0
+        and a.dtype == b.dtype
+        and types.heat_type_is_inexact(a.dtype)
         and (
             (a.split == batch_dim and b.split is None)
             or (a.split is None and b.split == batch_dim + 1)
-            or (a.split is not None and a.split == b.split and a.split < batch_dim)
+            or (batch_dim > 0 and a.split == 0 and b.split == 0)
         )
     ):
         expected_split = a.split if a.split is not None else b.split
