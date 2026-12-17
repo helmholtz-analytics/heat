@@ -166,6 +166,26 @@ class TestQR(TestCase):
         self.assertTrue(ht.allclose(q.transpose([0, 2, 1]) @ q, batched_id, atol=1e-3, rtol=1e-3))
         self.assertTrue(ht.allclose(q @ r, x, atol=1e-3, rtol=1e-3))
 
+    def test_qr_split0_wide_compact_Q(self):
+        # Wide row-split matrix (M < N): Q must not retain the wider input buffer
+        comm = ht.MPI_WORLD
+        shape = (4 * comm.size + 1, 16 * comm.size)
+        mat = ht.random.randn(*shape, dtype=ht.float32, split=0)
+        q, r = ht.linalg.qr(mat, mode="reduced")
+
+        self.assertEqual(q.split, 0)
+        self.assertEqual(r.split, 0)
+        self.assertEqual(q.lshape, comm.chunk((shape[0], shape[0]), 0)[1])
+        self.assertEqual(r.lshape, comm.chunk((shape[0], shape[1]), 0)[1])
+        self.assertEqual(
+            q.larray.untyped_storage().nbytes(),
+            q.larray.numel() * q.larray.element_size(),
+        )
+        self.assertTrue(ht.allclose(q @ r, mat, atol=1e-3, rtol=1e-3))
+        self.assertTrue(
+            ht.allclose(q.T @ q, ht.eye(shape[0], dtype=ht.float32), atol=1e-3, rtol=1e-3)
+        )
+
     def test_wronginputs(self):
         # test wrong input type
         with self.assertRaises(TypeError):
