@@ -849,7 +849,10 @@ def max(
     if isinstance(x, (Tuple, List)):
         return torch.tensor(x).max().item()
 
-    smallest_value = -sanitation.sanitize_infinity(x)
+    # the empty-process contribution must be a true identity, so -inf rather than -finfo.max
+    smallest_value = (
+        float("-inf") if x.larray.is_floating_point() else -sanitation.sanitize_infinity(x)
+    )
     return _operations.__reduce_op(
         x, local_max, MPI.MAX, axis=axis, out=out, neutral=smallest_value, keepdims=keepdims
     )
@@ -1214,7 +1217,10 @@ def min(
     if isinstance(x, (Tuple, List)):
         return torch.tensor(x).min().item()
 
-    largest_value = sanitation.sanitize_infinity(x)
+    # the empty-process contribution must be a true identity, so +inf rather than finfo.max
+    largest_value = (
+        float("inf") if x.larray.is_floating_point() else sanitation.sanitize_infinity(x)
+    )
     return _operations.__reduce_op(
         x, local_min, MPI.MIN, axis=axis, out=out, neutral=largest_value, keepdims=keepdims
     )
