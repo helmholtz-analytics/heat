@@ -480,6 +480,12 @@ class TestFactories(TestCase):
         x = ht.array(local, is_split=0, copy=False)
         self.assertEqual(x.larray.data_ptr(), local.data_ptr())
         self.assertEqual(x.dtype, ht.int64)
+        self.assertEqual(x.split, 0)
+        self.assertEqual(x.lshape, (3,))
+        self.assertEqual(x.gshape, (3 * size,))
+        np.testing.assert_array_equal(x.larray.cpu().numpy(), np.arange(3 * rank, 3 * rank + 3))
+        if not self.is_mps:
+            np.testing.assert_array_equal(x.numpy(), np.arange(3 * size))
 
     def test_array_implicit_device_selection(self):
         # test implicit device selection
