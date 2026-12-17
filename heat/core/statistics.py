@@ -849,7 +849,10 @@ def max(
     if isinstance(x, (Tuple, List)):
         return torch.tensor(x).max().item()
 
-    smallest_value = -sanitation.sanitize_infinity(x)
+    # the empty-process contribution must be a true identity, so -inf rather than -finfo.max
+    smallest_value = (
+        float("-inf") if x.larray.is_floating_point() else -sanitation.sanitize_infinity(x)
+    )
     return _operations.__reduce_op(
         x, local_max, MPI.MAX, axis=axis, out=out, neutral=smallest_value, keepdims=keepdims
     )
@@ -981,12 +984,12 @@ def mean(x: DNDarray, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> DND
         if x.lshape[x.split] != 0:
             mu = torch.mean(x.larray, dim=axis)
         else:
-            mu = factories.zeros(output_shape_i, device=x.device)
+            mu = factories.zeros(output_shape_i, dtype=acc_dtype, device=x.device)
 
         mu_shape = list(mu.shape) if list(mu.shape) else [1]
 
-        mu_tot = factories.zeros(([x.comm.size] + mu_shape), device=x.device)
-        n_tot = factories.zeros(x.comm.size, device=x.device)
+        mu_tot = factories.zeros(([x.comm.size] + mu_shape), dtype=acc_dtype, device=x.device)
+        n_tot = factories.zeros(x.comm.size, dtype=acc_dtype, device=x.device)
         n_tot[x.comm.rank] = float(x.lshape[x.split])
         mu_tot[x.comm.rank, :] = mu
         x.comm.Allreduce(MPI.IN_PLACE, n_tot, MPI.SUM)
@@ -1005,6 +1008,9 @@ def mean(x: DNDarray, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> DND
             x = x.astype(types.float64)
         else:
             x = x.astype(types.float32)
+    # merge the local means at (at least) the precision of the data, so that float64 (and complex)
+    # inputs are not reduced in float32
+    acc_dtype = types.canonical_heat_type(torch.promote_types(x.larray.dtype, torch.float32))
 
     if axis is None:
         # full matrix calculation
@@ -1026,8 +1032,8 @@ def mean(x: DNDarray, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> DND
             if torch.isnan(mu_in):
                 mu_in = 0.0
             n = x.lnumel
-            mu_tot = factories.zeros((x.comm.size, 2), device=x.device)
-            mu_proc = factories.zeros((x.comm.size, 2), device=x.device)
+            mu_tot = factories.zeros((x.comm.size, 2), dtype=acc_dtype, device=x.device)
+            mu_proc = factories.zeros((x.comm.size, 2), dtype=acc_dtype, device=x.device)
             mu_proc[x.comm.rank] = mu_in, float(n)
             x.comm.Allreduce(mu_proc, mu_tot, MPI.SUM)
 
@@ -1211,7 +1217,10 @@ def min(
     if isinstance(x, (Tuple, List)):
         return torch.tensor(x).min().item()
 
-    largest_value = sanitation.sanitize_infinity(x)
+    # the empty-process contribution must be a true identity, so +inf rather than finfo.max
+    largest_value = (
+        float("inf") if x.larray.is_floating_point() else sanitation.sanitize_infinity(x)
+    )
     return _operations.__reduce_op(
         x, local_min, MPI.MIN, axis=axis, out=out, neutral=largest_value, keepdims=keepdims
     )
@@ -2225,7 +2234,11 @@ def var(
     # ----------------------------------------------------------------------------------------------
     if axis is None:  # no axis given
         if not x.is_distributed():  # not distributed (full tensor on one node)
-            ret = torch.var(x.larray.float(), correction=correction)
+            # compute in (at least) float32, but do not downcast float64 input
+            ret = torch.var(
+                x.larray.to(torch.promote_types(x.larray.dtype, torch.float32)),
+                correction=correction,
+            )
             return DNDarray(
                 ret, tuple(ret.shape), types.heat_type_of(ret), None, x.device, x.comm, True
             )

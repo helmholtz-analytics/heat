@@ -989,6 +989,99 @@ class TestStatistics(TestCase):
             self.assertTrue(ht.allclose(ht.mean(iris), 3.46366666666667))
             self.assertTrue(ht.allclose(ht.mean(iris, axis=0), ax0))
 
+    def test_max_min_nan(self):
+        # NaNs must propagate through distributed max/min like in numpy, no matter
+        # on which process they sit (MPI.MAX/MPI.MIN alone drop them)
+        size = ht.MPI_WORLD.size
+
+        def check(x, data, ht_func, np_func, axis, keepdims):
+            res = ht_func(x, axis=axis, keepdims=keepdims)
+            expected = np_func(data, axis=axis, keepdims=keepdims)
+            self.assertEqual(res.shape, np.shape(expected))
+            np.testing.assert_array_equal(res.numpy(), expected)
+            # the split survives only if it is not reduced, shifted by the dropped axes
+            if x.split is None or axis is None or axis == x.split:
+                exp_split = None
+            elif keepdims or axis > x.split:
+                exp_split = x.split
+            else:
+                exp_split = x.split - 1
+            self.assertEqual(res.split, exp_split)
+            if exp_split is None:
+                exp_lshape = np.shape(expected)
+            else:
+                exp_lshape = x.comm.chunk(np.shape(expected), exp_split)[1]
+            self.assertEqual(res.lshape, tuple(exp_lshape))
+
+        funcs = ((ht.max, np.max), (ht.min, np.min))
+        reductions = ((None, False), (0, False), (1, False), (0, True), (1, True))
+        dtypes = (np.float16, np.float32) if self.is_mps else (np.float16, np.float32, np.float64)
+        for dtype in dtypes:
+            data = np.arange((3 * size + 1) * 4, dtype=dtype).reshape(3 * size + 1, 4)
+            data[1, 1] = np.nan
+            data[-1, 2] = np.nan
+            data[size, 3] = np.nan
+            # edge cases: NaN on the last process only, an all-NaN column, +-inf, and -0.0 vs +0.0
+            edge = np.zeros((2 * size + 1, 6), dtype=dtype)
+            edge[:, 0] = np.linspace(-3, 3, 2 * size + 1)
+            edge[-1, 0] = np.nan
+            edge[:, 1] = np.nan
+            edge[:, 2] = -np.inf
+            edge[0, 2] = np.inf
+            edge[:, 3] = np.inf
+            edge[-1, 3] = -np.inf
+            edge[::2, 4] = -0.0
+            edge[:, 5] = -0.0
+            # fewer rows than processes: empty shards along split=0; the all--inf and all-+inf
+            # columns check that the empty shards contribute -inf/+inf, not -finfo.max/finfo.max
+            short = np.array(
+                [[np.nan, -1.0, -0.0, -np.inf, np.inf], [2.0, -np.inf, 0.0, -np.inf, np.inf]],
+                dtype=dtype,
+            )
+            for arr in (data, edge, short):
+                for split in (None, 0, 1):
+                    x = ht.array(arr, split=split)
+                    for ht_func, np_func in funcs:
+                        for axis, keepdims in reductions:
+                            check(x, arr, ht_func, np_func, axis, keepdims)
+
+        # reducing a zero-length dimension into a non-empty result has no answer (as in numpy),
+        # while an empty local chunk along a non-reduced dimension still gives an empty result
+        empty = np.zeros((0, size + 2), dtype=np.float32)
+        for split in (None, 0, 1):
+            x = ht.array(empty, split=split)
+            for ht_func, np_func in funcs:
+                with self.assertRaises(ValueError):
+                    ht_func(x, axis=0)
+                with self.assertRaises(ValueError):
+                    ht_func(x)
+                check(x, empty, ht_func, np_func, 1, False)
+
+    def test_mean_var_precision(self):
+        # the distributed merge of means and the non-distributed var must not reduce float64
+        # (or complex) data in float32
+        if self.is_mps:
+            self.skipTest("float64 and complex are not supported on MPS")
+        size = ht.MPI_WORLD.size
+        data = 1e8 + np.tile([1.0, 1.25], 2 * size).reshape(-1, 2)
+        for split in (None, 0, 1):
+            x = ht.array(data, split=split)
+            for axis in (None, 0, 1):
+                m = ht.mean(x, axis=axis)
+                self.assertEqual(m.dtype, ht.float64)
+                np.testing.assert_allclose(m.numpy(), np.mean(data, axis=axis), rtol=1e-15)
+            v = ht.var(x)
+            self.assertEqual(v.dtype, ht.float64)
+            np.testing.assert_allclose(v.item(), np.var(data), rtol=1e-6)
+        for dtype in (np.complex64, np.complex128):
+            cdata = (np.arange(4 * size) + 1j * np.arange(4 * size)[::-1]).astype(dtype)
+            cdata = cdata.reshape(-1, 2)
+            for split in (None, 0, 1):
+                x = ht.array(cdata, split=split)
+                for axis in (None, 0, 1):
+                    m = ht.mean(x, axis=axis)
+                    np.testing.assert_allclose(m.numpy(), np.mean(cdata, axis=axis), rtol=1e-6)
+
     def test_min(self):
         data = [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]
 
@@ -1487,11 +1580,12 @@ class TestStatistics(TestCase):
     def test_std(self):
         # test basics
         a = ht.arange(1, 5)
-        self.assertAlmostEqual(a.std(), 1.118034)
+        # std returns a Python float on CPU and a 0-d DNDarray on GPU; compare as float
+        self.assertAlmostEqual(float(a.std()), 1.118034)
         if self.is_mps:
-            self.assertAlmostEqual(a.std(bessel=True).item(), 1.2909944, places=5)
+            self.assertAlmostEqual(float(a.std(bessel=True)), 1.2909944, places=5)
         else:
-            self.assertAlmostEqual(a.std(bessel=True), 1.2909944)
+            self.assertAlmostEqual(float(a.std(bessel=True)), 1.2909944)
 
         # test raises
         x = ht.zeros((2, 3, 4))
