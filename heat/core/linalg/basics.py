@@ -24,6 +24,7 @@ from .. import sanitation
 from .. import statistics
 from .. import stride_tricks
 from .. import types
+from .. import random as ht_random
 from ..random import randn
 from .qr import qr
 from .solver import solve_triangular
@@ -50,6 +51,35 @@ __all__ = [
     "vecdot",
     "vector_norm",
 ]
+
+
+def _randn_like_dtype(
+    *shape: int,
+    dtype: types.datatype,
+    split: Optional[int],
+    device,
+    comm,
+) -> DNDarray:
+    """
+    Generate standard normal random entries supporting complex dtypes under both
+    Batchparallel and Threefry RNGs with minimal temporary memory.
+    """
+    if types.heat_type_is_complexfloating(dtype) and ht_random.get_state()[0] == "Threefry":
+        real_dtype = types.float32 if dtype == types.complex64 else types.float64
+        re = randn(*shape, dtype=real_dtype, split=split, device=device, comm=comm)
+        im = randn(*shape, dtype=real_dtype, split=split, device=device, comm=comm)
+        out = DNDarray(
+            torch.complex(re.larray, im.larray),
+            gshape=re.gshape,
+            dtype=dtype,
+            split=re.split,
+            device=re.device,
+            comm=re.comm,
+            balanced=re.balanced,
+        )
+        del re, im
+        return out
+    return randn(*shape, dtype=dtype, split=split, device=device, comm=comm)
 
 
 def _estimate_largest_singularvalue(A: DNDarray, algorithm: str = "fro") -> DNDarray:
@@ -138,7 +168,7 @@ def condest(
         # random samples from unit sphere
         # regarding the split: if A.split == 1, then n is probably large and we should split along an axis of size n; otherwise, both n and nsamples should be small
         Q, R_not_used = qr(
-            randn(
+            _randn_like_dtype(
                 n,
                 nsamples,
                 dtype=A.dtype,
@@ -149,11 +179,7 @@ def condest(
         )
         del R_not_used
 
-        est = (
-            matrix_norm(R @ Q)
-            * A.dtype((m / nsamples) ** 0.5, comm=A.comm)
-            * matrix_norm(solve_triangular(R, Q))
-        )
+        est = matrix_norm(R @ Q) * (m / nsamples) ** 0.5 * matrix_norm(solve_triangular(R, Q))
 
         return est.squeeze()
     else:

@@ -145,6 +145,20 @@ class TestZolopolar(TestCase):
                         )
                     )
         # exercise internal condition-number estimation on complex distributed input
-        A_cond = ht.random.randn(40, 25, split=0, dtype=ht.complex128)
-        U_cond, H_cond = ht.polar(A_cond, condition_estimate=0.5)
-        self._check_polar(A_cond, U_cond, H_cond, 1e-6)
+        # under both Batchparallel and Threefry RNGs
+        prev_state = ht.random.get_state()
+        try:
+            for generator in ("Batchparallel", "Threefry"):
+                setattr(ht.random, "__rng", generator)
+                ht.random.set_state((generator, 42, 0))
+                A_cond = ht.array(
+                    np.random.default_rng(11).standard_normal((40, 25))
+                    + 1j * np.random.default_rng(12).standard_normal((40, 25)),
+                    dtype=ht.complex128,
+                    split=0,
+                )
+                U_cond, H_cond = ht.polar(A_cond, condition_estimate=0.5)
+                self._check_polar(A_cond, U_cond, H_cond, 1e-6)
+        finally:
+            setattr(ht.random, "__rng", prev_state[0])
+            ht.random.set_state(prev_state)

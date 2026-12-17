@@ -64,6 +64,26 @@ class TestEigh(TestCase):
         Lambda, H = ht.linalg.eigh(X, r_max_zolopd=1, silent=False)
         self._check_eigh_result(X, Lambda, H)
 
+    def test_eigh_complex_threefry_and_small_subproblem(self):
+        if self.is_mps:
+            self.skipTest("Complex eigh not tested on MPS")
+        rng = np.random.default_rng(7)
+        prev_state = ht.random.get_state()
+        try:
+            ht.random.set_state(("Threefry", 42, 0))
+            for n, dtypes in ((6, (ht.complex128,)), (25, (ht.complex64, ht.complex128))):
+                data = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+                data = data + data.conj().T
+                for dtype in dtypes:
+                    for split in (None, 0, 1):
+                        with self.subTest(n=n, dtype=dtype, split=split):
+                            A = ht.array(data, dtype=dtype, split=split)
+                            Lambda, V = ht.linalg.eigh(A)
+                            self._check_eigh_result(A, Lambda, V)
+        finally:
+            setattr(ht.random, "__rng", prev_state[0])
+            ht.random.set_state(prev_state)
+
     def test_eigh_catch_wrong_inputs(self):
         # non-DNDarray input
         with self.assertRaises(TypeError):

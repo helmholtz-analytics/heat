@@ -11,8 +11,8 @@ from ..dndarray import DNDarray
 from .. import factories
 from .. import types
 from ..linalg import matrix_norm, vector_norm, matmul, qr, polar
+from .basics import _randn_like_dtype
 from ..indexing import where
-from ..random import randn
 from ..devices import Device
 from ..manipulations import vstack, hstack, concatenate, diag, balance
 from .. import statistics
@@ -20,6 +20,27 @@ from ..sanitation import sanitize_in
 
 
 __all__ = ["eigh"]
+
+
+def _add_diagonal_(M: DNDarray, val: float) -> DNDarray:
+    """Add scalar ``val`` to the main diagonal of a 2D distributed matrix in-place."""
+    if M.split is None:
+        M.larray.diagonal().add_(val)
+    else:
+        if M.balanced:
+            offset = M.comm.chunk(M.gshape, M.split)[0]
+        else:
+            _, displs = M.counts_displs()
+            offset = displs[M.comm.rank]
+        if M.split == 0:
+            end = min(offset + M.lshape[0], M.shape[1])
+            if offset < end:
+                M.larray[: end - offset, offset:end].diagonal().add_(val)
+        else:
+            end = min(offset + M.lshape[1], M.shape[0])
+            if offset < end:
+                M.larray[offset:end, : end - offset].diagonal().add_(val)
+    return M
 
 
 def _subspaceiteration(
@@ -64,18 +85,14 @@ def _subspaceiteration(
 
     # this initialization is proposed in Ref. 1, Sect. 5.1
     k = int(round(matrix_norm(C, ord="fro").item() ** 2))
-    columnnorms = vector_norm(C, axis=0)
-    idx = where(
-        columnnorms
-        >= factories.ones(
-            columnnorms.shape,
-            comm=columnnorms.comm,
-            split=columnnorms.split,
-            device=columnnorms.device,
-        )
-        * statistics.percentile(columnnorms, 100.0 * (1 - (k + safetyparam) / columnnorms.shape[0]))
-    )[0]
-    X = C[:, idx].balance()
+    if k + safetyparam >= C.shape[1]:
+        X = C.copy()
+    else:
+        columnnorms = vector_norm(C, axis=0)
+        pct = 100.0 * (1 - (k + safetyparam) / columnnorms.shape[0])
+        thresh = statistics.percentile(columnnorms, pct).item()
+        idx = where(columnnorms >= thresh)[0]
+        X = C[:, idx].balance()
 
     # actual subspace iteration
     it = 1
@@ -85,7 +102,7 @@ def _subspaceiteration(
             X = hstack(
                 [
                     X,
-                    randn(
+                    _randn_like_dtype(
                         X.shape[0],
                         X.shape[0] - X.shape[1],
                         dtype=X.dtype,
@@ -160,20 +177,15 @@ def _eigh(
     # now we handle the main case: Zolo-PD is used to reduce the problem to two independent problems
     sigma = statistics.median(diag(A).real)
 
-    U = polar.polar(
-        A
-        - sigma * factories.eye((n, n), dtype=A.dtype, device=A.device, comm=A.comm, split=A.split),
-        r,
-        False,
-    )
+    A_shifted = A.copy()
+    _add_diagonal_(A_shifted, -sigma.item())
+    U = polar.polar(A_shifted, r, False)
+    del A_shifted
 
-    V, k = _subspaceiteration(
-        A,
-        0.5
-        * (U + factories.eye((n, n), dtype=A.dtype, device=A.device, comm=A.comm, split=A.split)),
-        silent,
-        depth,
-    )
+    _add_diagonal_(U, 1.0)
+    U *= 0.5
+    V, k = _subspaceiteration(A, U, silent, depth=depth)
+    del U
     A = V.conj().T @ A @ V
 
     if A.comm.rank == 0 and not silent:
@@ -204,18 +216,23 @@ def _eigh(
             A.larray[:k, :] if rank < nprocs1 else A.larray[k:, :],
             comm=local_comm,
             is_split=A.split,
+            device=A.device,
         )
     else:
         A_local = factories.array(
             A.larray[:, :k] if rank < nprocs1 else A.larray[:, k:],
             comm=local_comm,
             is_split=A.split,
+            device=A.device,
         )
 
     Lambda_local, V_local = _eigh(A_local, r, silent, r_max, depth + 1, orig_lsize)
 
-    Lambda = factories.array(Lambda_local.larray, is_split=0, comm=A.comm)
+    Lambda = factories.array(Lambda_local.larray, is_split=0, comm=A.comm, device=A.device)
     V_local_larray = V_local.larray
+    V_local_device = V_local.device.torch_device
+    del A_local, Lambda_local, V_local
+    local_comm.Free()
     if A.split == 0:
         if rank < nprocs1:
             V_local_larray = torch.hstack(
@@ -225,7 +242,7 @@ def _eigh(
                         V_local_larray.shape[0],
                         n - k,
                         dtype=V_local_larray.dtype,
-                        device=V_local.device.torch_device,
+                        device=V_local_device,
                     ),
                 ]
             )
@@ -236,7 +253,7 @@ def _eigh(
                         V_local_larray.shape[0],
                         k,
                         dtype=V_local_larray.dtype,
-                        device=V_local.device.torch_device,
+                        device=V_local_device,
                     ),
                     V_local_larray,
                 ]
@@ -250,7 +267,7 @@ def _eigh(
                         n - k,
                         V_local_larray.shape[1],
                         dtype=V_local_larray.dtype,
-                        device=V_local.device.torch_device,
+                        device=V_local_device,
                     ),
                 ]
             )
@@ -261,7 +278,7 @@ def _eigh(
                         k,
                         V_local_larray.shape[1],
                         dtype=V_local_larray.dtype,
-                        device=V_local.device.torch_device,
+                        device=V_local_device,
                     ),
                     V_local_larray,
                 ]

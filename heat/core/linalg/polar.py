@@ -92,14 +92,14 @@ def _in_place_qr_with_q_only(A: DNDarray, procs_to_merge: int = 2) -> None:
         # unlike in heat.linalg.qr, we know by assumption of Zolo-PD that A has at least as many rows as columns
 
         nprocs = A.comm.size
+        A_lshapes = A.lshape_map
         with torch.no_grad():
             for i in range(nprocs):
                 # this loop goes through all the column-blocks (i.e. local arrays) of the matrix
                 # this corresponds to the loop over all columns in classical Gram-Schmidt
-                A_lshapes = A.lshape_map
                 if i < nprocs - 1:
                     if A.comm.rank > i:
-                        Q_buf = torch.zeros(
+                        Q_buf = torch.empty(
                             tuple(A_lshapes[i, :]),
                             dtype=A.larray.dtype,
                             device=A.device.torch_device,
@@ -116,12 +116,14 @@ def _in_place_qr_with_q_only(A: DNDarray, procs_to_merge: int = 2) -> None:
                     if i < nprocs - 1:
                         Q_buf = A.larray
 
-                if i < nprocs - 1 and A.comm.rank >= i:
-                    sub_comm.Bcast(Q_buf, root=0)
+                if i < nprocs - 1:
+                    if A.comm.rank >= i:
+                        sub_comm.Bcast(Q_buf, root=0)
+                    sub_comm.Free()
 
                 if A.comm.rank > i:
                     # subtract the contribution of the current block of columns from the remaining columns
-                    R_loc = torch.transpose(torch.conj(Q_buf), -2, -1) @ A.larray
+                    R_loc = Q_buf.mH @ A.larray
                     A.larray -= Q_buf @ R_loc
                     del R_loc, Q_buf
 
@@ -228,18 +230,18 @@ def polar(
     if not A.is_distributed():
         U, s, vh = torch.linalg.svd(A.larray, full_matrices=False)
         U @= vh
-        H = vh.conj().T @ torch.diag(s.to(vh.dtype)) @ vh
         if calcH:
-            return factories.array(U, is_split=None, comm=A.comm), factories.array(
-                H, is_split=None, comm=A.comm
+            H = (vh.mH * s) @ vh
+            return factories.array(U, is_split=None, comm=A.comm, device=A.device), factories.array(
+                H, is_split=None, comm=A.comm, device=A.device
             )
         else:
-            return factories.array(U, is_split=None, comm=A.comm)
+            return factories.array(U, is_split=None, comm=A.comm, device=A.device)
 
     alpha = _estimate_largest_singularvalue(A).item()
 
     if condition_estimate <= 1.0:
-        kappa = condest(A).real.item()
+        kappa = condest(A).item()
     else:
         kappa = condition_estimate
 
@@ -261,7 +263,7 @@ def polar(
     )
     counts = tuple(local_shapes)
     displacements = tuple(np.cumsum([0] + list(local_shapes))[:-1])
-    X_collected_local = torch.zeros(
+    X_collected_local = torch.empty(
         new_local_shape, dtype=A.dtype.torch_type(), device=A.device.torch_device
     )
     horizontal_comm.Allgatherv(
@@ -280,7 +282,6 @@ def polar(
     ell = 1.0 / kappa
     c, a, Mhat = _compute_zolotarev_coefficients(r, ell, A.device, dtype=real_dtype)
 
-    itmax = _zolopd_n_iterations(r, kappa)
     while it < itmax:
         it += 1
         if not silent:
@@ -316,9 +317,14 @@ def polar(
         horizontal_comm.Allreduce(MPI.IN_PLACE, X.larray, op=MPI.SUM)
 
         # check for convergence and break if tolerance is reached
-        if it > 1 and matrix_norm(X - X_old, ord="fro") / matrix_norm(X, ord="fro") <= tol ** (
-            1 / (2 * r + 1)
-        ):
+        converged = False
+        if it > 1:
+            X_old -= X
+            converged = matrix_norm(X_old, ord="fro") / matrix_norm(X, ord="fro") <= tol ** (
+                1 / (2 * r + 1)
+            )
+        del X_old
+        if converged:
             if not silent:
                 if A.comm.rank == 0:
                     print(f"Zolotarev-PD iteration converged after {it} iterations.")
@@ -361,12 +367,17 @@ def polar(
         ]
     U = factories.array(U_local, is_split=A.split, comm=A.comm, device=A.device)
     del X
+    horizontal_comm.Free()
+    vertical_comm.Free()
     U.balance_()
 
     # postprocessing: compute H if requested
     if calcH:
         H = matmul(U.conj().T, A)
-        H = 0.5 * (H + H.conj().T.resplit(H.split))
-        return U, H.resplit(A.split)
+        H += H.conj().T.resplit(H.split)
+        H *= 0.5
+        if H.split != A.split:
+            H.resplit_(A.split)
+        return U, H
     else:
         return U
