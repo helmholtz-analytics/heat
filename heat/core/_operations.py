@@ -1,5 +1,6 @@
 """Generalized operations for DNDarray"""
 
+import math
 import builtins
 import numpy as np
 import torch
@@ -459,6 +460,17 @@ def __reduce_op(
     split = x.split
     balanced = x.balanced
 
+    # max/min have no neutral element: reducing a zero-length dimension into a non-empty
+    # result has no answer, as in numpy. Decided on the global shape, so all processes agree.
+    if partial_op.__name__ in ("local_max", "local_min") and 0 in x.gshape:
+        reduced = range(x.ndim) if axis is None else axis
+        result_size = math.prod(x.gshape[d] for d in range(x.ndim) if d not in reduced)
+        if result_size > 0:
+            raise ValueError(
+                f"zero-size array to reduction operation {partial_op.__name__[6:]} "
+                "which has no identity"
+            )
+
     # if local tensor is empty, replace it with the identity element
     if x.is_distributed() and 0 in x.lshape and (axis is None or split in axis):
         if neutral is None:
@@ -485,9 +497,12 @@ def __reduce_op(
     else:
         output_shape = x.gshape
         for dim in axis:
-            if not (
-                partial.shape.numel() == 0 and partial_op.__name__ in ("local_max", "local_min")
-            ):  # no neutral element for max/min
+            if partial.shape.numel() == 0 and partial_op.__name__ in ("local_max", "local_min"):
+                # max/min have no neutral element, so an empty local chunk cannot be
+                # reduced. Its result is still empty (checked above), but the reduced
+                # dimension must have size 1 like on the other processes.
+                partial = partial.new_empty(partial.shape[:dim] + (1,) + partial.shape[dim + 1 :])
+            else:
                 partial = partial_op(partial, dim=dim, keepdim=True)
             output_shape = output_shape[:dim] + (1,) + output_shape[dim + 1 :]
         if not keepdims and len(partial.shape) != 1:
@@ -507,7 +522,22 @@ def __reduce_op(
             split = None
             balanced = True
             if x.comm.is_distributed():
-                x.comm.Allreduce(MPI.IN_PLACE, partial, reduction_op)
+                # MPI.MAX/MPI.MIN compare with `<`/`>` and therefore silently drop NaNs. Reduce
+                # an order-preserving integer view instead (negative floats: flip all bits but
+                # the sign), with NaN mapped to the integer max/min so that it always wins.
+                # See https://en.wikipedia.org/wiki/IEEE_754#Design_rationale
+                if reduction_op in (MPI.MAX, MPI.MIN) and partial.is_floating_point():
+                    itype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[partial.element_size()]
+                    info = torch.iinfo(itype)
+                    key = partial.contiguous().view(itype)
+                    key = key ^ ((key >> (info.bits - 1)) & info.max)
+                    key.masked_fill_(
+                        torch.isnan(partial), info.max if reduction_op == MPI.MAX else info.min
+                    )
+                    x.comm.Allreduce(MPI.IN_PLACE, key, reduction_op)
+                    partial = (key ^ ((key >> (info.bits - 1)) & info.max)).view(partial.dtype)
+                else:
+                    x.comm.Allreduce(MPI.IN_PLACE, partial, reduction_op)
         elif axis is not None and not keepdims:
             down_dims = len(tuple(dim for dim in axis if dim < x.split))
             split -= down_dims
