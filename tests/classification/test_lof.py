@@ -12,8 +12,9 @@ from heat.classification.localoutlierfactor import LocalOutlierFactor
 from heat.testing.distribution import LAYOUTS, assert_split_consistent
 
 
-SPLITS = [None, 0] #, 1]
-DTYPES = [ht.float32, ht.float64] #, ht.int32, ht.int64]
+# like cdist_small, LOF does not support other splits
+SPLITS = [None, 0]
+DTYPES = [ht.float32, ht.float64, ht.int32, ht.int64]
 FULLY_DISTRIBUTED = [False, True]
 METRICS = ["euclidean", "manhattan"]
 
@@ -70,6 +71,20 @@ def assert_same_neighbors(idx: ht.DNDarray, expected: np.ndarray) -> None:
             + "\n".join(diffs[:10])
             + more
         )
+
+
+BALANCE_WARNING = "not balanced across processes"
+
+
+def fit_lof(lof: LocalOutlierFactor, X: ht.DNDarray, layout: str) -> None:
+    """Fit ``lof`` on ``X``, warning about balancing exactly once if ``layout`` is not balanced."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        lof.fit(X)
+    n_balance = sum(BALANCE_WARNING in str(w.message) for w in caught)
+    assert n_balance == int(layout != "balanced"), (
+        f"{n_balance} balancing warnings for layout '{layout}': {[str(w.message) for w in caught]}"
+    )
 
 
 def assert_aligned_with_input(result, X):
@@ -151,6 +166,22 @@ def test_fit_too_few_samples(split, device):
         LocalOutlierFactor().fit(X)
 
 
+def test_fit_unsupported_split(device):
+    """Splits other than None and 0 are not supported, like in cdist_small."""
+    X = ht.array(LOF_DATA, split=1, device=device)
+    with pytest.raises(NotImplementedError):
+        LocalOutlierFactor().fit(X)
+
+
+@pytest.mark.parametrize("dtype", [ht.complex64, ht.complex128])
+@pytest.mark.parametrize("split", SPLITS)
+def test_fit_unsupported_dtype(split, dtype, device, is_mps):
+    """Complex data is not supported, like in cdist_small."""
+    if is_mps and dtype == ht.complex128:
+        pytest.skip("Datatype complex128 not supported by MPS backend.")
+    X = ht.array(LOF_DATA, dtype=dtype, split=split, device=device)
+    with pytest.raises(NotImplementedError):
+        LocalOutlierFactor().fit(X)
 
 
 def test_top_n_larger_than_samples(make_array):
@@ -183,7 +214,7 @@ def test_lof_matches_sklearn(split, dtype, layout, fully_distributed, metric, ma
     ref = sklearn_lof(x_np, n_neighbors=10, metric=metric)
 
     lof = LocalOutlierFactor(n_neighbors=10, metric=metric, fully_distributed=fully_distributed)
-    lof.fit(X)
+    fit_lof(lof, X, layout)
 
     # input is untouched
     assert X.dtype == dtype
@@ -219,7 +250,7 @@ def test_lof_n_neighbors(n_neighbors, split, layout, make_array):
         warnings.simplefilter("ignore", UserWarning)
         ref = sklearn_lof(LOF_DATA, n_neighbors=n_neighbors)
         lof = LocalOutlierFactor(n_neighbors=n_neighbors)
-        lof.fit(X)
+    fit_lof(lof, X, layout)
 
     assert lof.n_neighbors_ == ref.n_neighbors_ == min(n_neighbors, X.shape[0] - 1)
     np.testing.assert_allclose(
@@ -238,10 +269,7 @@ def test_lof_chunks(chunks, split, layout, fully_distributed, make_array):
     X = make_array(LOF_DATA, split=split, layout=layout)
     ref = sklearn_lof(LOF_DATA, n_neighbors=10)
     lof = LocalOutlierFactor(n_neighbors=10, chunks=chunks, fully_distributed=fully_distributed)
-    with warnings.catch_warnings():
-        # chunks larger than the number of local rows
-        warnings.simplefilter("ignore", UserWarning)
-        lof.fit(X)
+    fit_lof(lof, X, layout)
 
     np.testing.assert_allclose(
         lof.lof_scores.numpy(), -ref.negative_outlier_factor_, rtol=1e-6, atol=1e-6
@@ -263,7 +291,7 @@ def test_lof_threshold_decision(threshold, split, layout, fully_distributed, mak
         threshold=threshold,
         fully_distributed=fully_distributed,
     )
-    lof.fit(X)
+    fit_lof(lof, X, layout)
 
     assert_aligned_with_input(lof.anomaly, X)
     anomaly = lof.anomaly.numpy()
@@ -293,7 +321,7 @@ def test_lof_top_n_decision(top_n, dtype, split, layout, fully_distributed, make
         top_n=top_n,
         fully_distributed=fully_distributed,
     )
-    lof.fit(X)
+    fit_lof(lof, X, layout)
 
     assert_aligned_with_input(lof.anomaly, X)
     anomaly = lof.anomaly.numpy()
@@ -315,7 +343,7 @@ def test_lof_float32_large_offset(split, layout, fully_distributed, make_array):
     X = make_array(x_np, dtype=ht.float32, split=split, layout=layout)
     ref = sklearn_lof(x_np, n_neighbors=10)
     lof = LocalOutlierFactor(n_neighbors=10, fully_distributed=fully_distributed)
-    lof.fit(X)
+    fit_lof(lof, X, layout)
 
     assert_same_neighbors(lof.idx_n_neighbors, ref.kneighbors()[1])
     np.testing.assert_allclose(
@@ -339,7 +367,7 @@ def test_lof_duplicates(split, layout, fully_distributed, make_array):
     # identical points have identical LOF quantities, so ties between copies don't change the scores
     ref = sklearn_lof(x_np, n_neighbors=10, check_ties=False)
     lof = LocalOutlierFactor(n_neighbors=10, fully_distributed=fully_distributed)
-    lof.fit(X)
+    fit_lof(lof, X, layout)
 
     idx_np = lof.idx_n_neighbors.numpy()
     self_hits = np.nonzero(np.any(idx_np == np.arange(len(idx_np))[:, None], axis=1))[0]
@@ -377,7 +405,7 @@ def test_lof_ties_independent_of_distribution(split, layout, fully_distributed, 
     expected = LocalOutlierFactor(n_neighbors=10, fully_distributed=fully_distributed)
     expected.fit(make_array(x_np))
     lof = LocalOutlierFactor(n_neighbors=10, fully_distributed=fully_distributed)
-    lof.fit(make_array(x_np, split=split, layout=layout))
+    fit_lof(lof, make_array(x_np, split=split, layout=layout), layout)
 
     np.testing.assert_allclose(
         lof.lof_scores.numpy(), expected.lof_scores.numpy(), rtol=1e-12, atol=1e-12
@@ -391,21 +419,43 @@ def test_lof_gaussian_metric_neighbors(split, layout, make_array):
     X = make_array(LOF_DATA, split=split, layout=layout)
     ref = sklearn_lof(LOF_DATA, n_neighbors=10, metric="euclidean")
     lof = LocalOutlierFactor(n_neighbors=10, metric="gaussian")
-    lof.fit(X)
+    fit_lof(lof, X, layout)
 
     assert_same_neighbors(lof.idx_n_neighbors, ref.kneighbors()[1])
 
+
 @pytest.mark.parametrize("fully_distributed", FULLY_DISTRIBUTED)
-@pytest.mark.parametrize("idx_layout", LAYOUTS)
-@pytest.mark.parametrize("a_layout", LAYOUTS)
-@pytest.mark.parametrize("split", [None, 0])
-def test_advanced_indexing(split, a_layout, idx_layout, fully_distributed, make_array):
-    """``A[idx]`` with distributed ``A`` and ``idx``, aligned with ``idx``."""
+@pytest.mark.parametrize("layout", [layout for layout in LAYOUTS if layout != "balanced"])
+def test_lof_balances_unbalanced_input(layout, fully_distributed, make_array):
+    """Unbalanced input is balanced on a copy: the results are balanced, the input is untouched."""
+    X = make_array(LOF_DATA, split=0, layout=layout)
+    lshape_map = X.create_lshape_map(force_check=True).clone()
+    expected = LocalOutlierFactor(n_neighbors=10, fully_distributed=fully_distributed)
+    expected.fit(make_array(LOF_DATA, split=0))
+    lof = LocalOutlierFactor(n_neighbors=10, fully_distributed=fully_distributed)
+    fit_lof(lof, X, layout)
+
+    assert torch.equal(X.create_lshape_map(force_check=True), lshape_map)
+    np.testing.assert_array_equal(X.numpy(), LOF_DATA)
+    assert lof.lof_scores.is_balanced(force_check=True)
+    assert lof.anomaly.is_balanced(force_check=True)
+    assert lof.idx_n_neighbors.is_balanced(force_check=True)
+    np.testing.assert_array_equal(lof.lof_scores.numpy(), expected.lof_scores.numpy())
+
+
+@pytest.mark.parametrize("fully_distributed", FULLY_DISTRIBUTED)
+@pytest.mark.parametrize("split", SPLITS)
+def test_advanced_indexing(split, fully_distributed, make_array):
+    """
+    ``A[idx]`` with distributed ``A`` and ``idx``, aligned with ``idx``.
+
+    Only balanced arrays are tested, ``fit`` balances unbalanced data before indexing.
+    """
     n, k = 55, 10
     a_np = 1.5 * np.arange(n, dtype=np.float64)
     idx_np = np.random.RandomState(7).randint(0, n, size=(n, k)).astype(np.int64)
-    A = make_array(a_np, split=split, layout=a_layout)
-    idx = make_array(idx_np, split=split, layout=idx_layout)
+    A = make_array(a_np, split=split)
+    idx = make_array(idx_np, split=split)
 
     lof = LocalOutlierFactor(fully_distributed=fully_distributed)
     result = lof._advanced_indexing(A, idx)

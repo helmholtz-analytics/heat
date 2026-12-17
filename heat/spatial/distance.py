@@ -304,6 +304,54 @@ def _stable_lexsort(dist: torch.Tensor, idx: torch.Tensor) -> tuple[torch.Tensor
     return dist_sorted, idx_sorted
 
 
+def _sanitize_cdist_small_input(X: DNDarray, Y: DNDarray) -> type[types.datatype]:
+    """
+    Check the data arrays of :func:`cdist_small` and return the floating point type of the result.
+
+    Parameters
+    ----------
+    X : DNDarray
+        2D array of size :math:`m \\times f`
+    Y : DNDarray
+        2D array of size :math:`n \\times f`
+
+    Returns
+    -------
+    promoted_type : type[datatype]
+        ``float32`` or ``float64``, the promotion of ``X.dtype``, ``Y.dtype`` and ``float32``.
+
+    Raises
+    ------
+    ValueError
+        If ``X`` or ``Y`` is not a DNDarray, not 2-dimensional, or they differ in ``shape[1]``.
+    NotImplementedError
+        If the splits are not both ``None`` or both ``0``, or the promoted type is not real.
+    """
+    if not isinstance(X, DNDarray) or not isinstance(Y, DNDarray):
+        raise ValueError(f"Inputs must be DNDarrays, but got X = {type(X)} and Y = {type(Y)}")
+
+    if X.ndim != 2 or Y.ndim != 2:
+        raise ValueError(
+            f"Inputs must be 2-dimensional, but have X.ndim={X.ndim} and Y.ndim={Y.ndim}"
+        )
+
+    if X.shape[1] != Y.shape[1]:
+        raise ValueError(
+            f"Inputs must have same shape[1], but have X.shape[1]={X.shape[1]} and Y.shape[1]={Y.shape[1]}"
+        )
+
+    if (X.split, Y.split) not in ((None, None), (0, 0)):
+        raise NotImplementedError(
+            "Currently, only distribution along axis 0 is supported, "
+            f"but got X.split = {X.split} and Y.split = {Y.split}"
+        )
+
+    promoted_type = types.promote_types(types.promote_types(X.dtype, Y.dtype), types.float32)
+    if promoted_type not in (types.float32, types.float64):
+        raise NotImplementedError(f"Datatype {promoted_type} currently not supported as input")
+    return promoted_type
+
+
 def cdist_small(
     X: DNDarray,
     Y: DNDarray,
@@ -330,24 +378,32 @@ def cdist_small(
         Define if the distances on each process are calculated iteratively. For example, if ``chunks=2``,
         each process will first compute one half of the distance matrix and then the second half. Default is 1.
 
+    Raises
+    ------
+    ValueError
+        If ``X`` or ``Y`` is not a 2D DNDarray, they differ in ``shape[1]``, ``metric`` is an unknown
+        string, or ``n_smallest`` is larger than ``Y.shape[0]``.
+    TypeError
+        If ``metric`` is neither a string nor a callable.
+    NotImplementedError
+        If the split combination or the datatype is not supported (see Notes).
+
     Notes
     -----
     - The matrix cdist_small is not square as in :func:`cdist`.
     - To reduce the number of required processes, the parameter ``chunks`` enables a chunk-wise calculation of the distance
       matrix in an iterative fashion. This allows to choose a trade-off between total memory consumption and computation time.
+    - Supported splits are ``X.split = Y.split = None`` and ``X.split = Y.split = 0``.
+    - The inputs are promoted to a common floating point type: ``int64`` and ``float64`` to ``float64``,
+      all other real types (integers, booleans, ``float32``) to ``float32``. Complex types are not supported.
+    - For ``split=0``, the returned indices assume that ``Y`` is balanced along axis 0
+      (see :func:`~heat.core.dndarray.DNDarray.is_balanced`).
 
     See Also
     --------
     - :func:`cdist`
     """
-    # input sanitation
-    if not isinstance(X, DNDarray) or not isinstance(Y, DNDarray):
-        raise ValueError(f"Inputs must be DNDarrays, but got X = {type(X)} and Y = {type(Y)}")
-
-    if X.shape[1] != Y.shape[1]:
-        raise ValueError(
-            f"Inputs must have same shape[1], but have X.shape[1]={X.shape[1]} and Y.shape[1]={Y.shape[1]}"
-        )
+    promoted_type = _sanitize_cdist_small_input(X, Y)
 
     if isinstance(metric, str):
         if metric not in METRIC_MAP:
@@ -363,8 +419,13 @@ def cdist_small(
             f"The parameter n_smallest ({n_smallest}) cannot be larger than the total number of samples in Y ({Y.shape[0]})."
         )
 
+    if X.dtype != promoted_type:
+        X = X.astype(promoted_type)
+    if Y.dtype != promoted_type:
+        Y = Y.astype(promoted_type)
+
     # if both X and Y are not distributed, we can use the standard torch.topk() function
-    if X.split is None and Y.split is None:
+    if X.split is None:
         current_dist, current_idx = _chunk_wise_topk(
             X.larray,
             Y.larray,
@@ -377,23 +438,7 @@ def cdist_small(
             current_idx, split=None, device=X.device, comm=X.comm
         )
 
-    if X.split != 0 or Y.split != 0:
-        raise NotImplementedError(
-            "Currently, only distribution along axis 0 is supported, "
-            f"but got X.split = {X.split} and Y.split = {Y.split}"
-        )
-
-    # type promotion
-    promoted_type = types.promote_types(X.dtype, Y.dtype)
-    promoted_type = types.promote_types(promoted_type, types.float32)
-    X = X.astype(promoted_type)
-    Y = Y.astype(promoted_type)
-    if promoted_type == types.float32:
-        torch_type = torch.float32
-    elif promoted_type == types.float64:
-        torch_type = torch.float64
-    else:
-        raise NotImplementedError(f"Datatype {X.dtype} currently not supported as input")
+    torch_type = promoted_type.torch_type()
 
     # setup for MPI communication
     comm = X.comm
