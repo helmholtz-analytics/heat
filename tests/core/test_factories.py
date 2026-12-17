@@ -420,6 +420,89 @@ class TestFactories(TestCase):
                 dim = self.get_rank() + 1
                 ht.array([[0] * dim] * dim, is_split=0)
 
+    def test_array_is_split_mixed_dtypes(self):
+        """Local slices with different dtypes must result in the same, promoted dtype on all ranks."""
+        rank, size = self.get_rank(), self.get_size()
+
+        def assert_on_all_ranks(x, **checks):
+            # gather the names of failed checks from every rank, then assert collectively
+            failed = [name for name, ok in checks.items() if not ok]
+            self.assertEqual(x.comm.allgather(failed), [[]] * size)
+
+        type_pairs = [
+            (torch.int32, torch.float32),
+            (torch.int64, torch.int16),
+            (torch.int64, torch.float32),
+        ]
+        if not self.is_mps:
+            type_pairs.append((torch.float32, torch.float64))
+        for first, other in type_pairs:
+            expected_dtype = ht.types.canonical_heat_type(first)
+            mps_fallback = False
+            if size > 1:
+                expected_dtype = ht.promote_types(first, other)
+                # MPS has no float64: fall back to float32 with a warning, as in concatenate
+                if self.is_mps and expected_dtype == ht.float64:
+                    expected_dtype, mps_fallback = ht.float32, True
+            # uneven local shapes, rank 0 has one row more
+            local_rows = 3 if rank == 0 else 2
+            offset = 0 if rank == 0 else 3 + 2 * (rank - 1)
+            local = torch.arange(
+                offset * 4, (offset + local_rows) * 4, device=self.device.torch_device
+            ).reshape(local_rows, 4)
+            local = local.to(first if rank == 0 else other)
+            for is_split, data in ((0, local), (1, local.T)):
+                if mps_fallback:
+                    with self.assertWarns(UserWarning):
+                        x = ht.array(data, is_split=is_split)
+                else:
+                    x = ht.array(data, is_split=is_split)
+                # all ranks report the same dtype (checked collectively first, so that a
+                # mismatch fails on every rank instead of hanging the other ranks)
+                dtypes = x.comm.allgather(x.dtype)
+                self.assertEqual(dtypes, [expected_dtype] * size)
+                n_rows = 3 + 2 * (size - 1)
+                expected = np.arange(n_rows * 4).reshape(n_rows, 4)
+                local_expected = expected[offset : offset + local_rows]
+                if is_split == 1:
+                    expected, local_expected = expected.T, local_expected.T
+                # per-rank checks are gathered before any further collective, so a
+                # failure on one rank fails on every rank instead of hanging the others
+                assert_on_all_ranks(
+                    x,
+                    larray_dtype=x.larray.dtype == expected_dtype.torch_type(),
+                    split=x.split == is_split,
+                    lshape=x.lshape == tuple(data.shape),
+                    gshape=x.gshape == expected.shape,
+                    local_values=np.array_equal(x.larray.cpu().numpy(), local_expected),
+                )
+                # compare the global array (skipped on MPS, where numpy() of a
+                # distributed array returns zeros with a non-MPS-aware MPI)
+                if not self.is_mps:
+                    np.testing.assert_array_equal(x.numpy(), expected)
+
+                # copy=False: promoting mixed local dtypes needs a copy, so every rank raises
+                if size > 1:
+                    with self.assertRaises(ValueError):
+                        ht.array(data, is_split=is_split, copy=False)
+
+        # copy=False with matching local dtypes still reuses the local buffer
+        local = torch.arange(3 * rank, 3 * rank + 3, device=self.device.torch_device)
+        x = ht.array(local, is_split=0, copy=False)
+        assert_on_all_ranks(
+            x,
+            data_ptr=x.larray.data_ptr() == local.data_ptr(),
+            dtype=x.dtype == ht.int64,
+            split=x.split == 0,
+            lshape=x.lshape == (3,),
+            gshape=x.gshape == (3 * size,),
+            local_values=np.array_equal(
+                x.larray.cpu().numpy(), np.arange(3 * rank, 3 * rank + 3)
+            ),
+        )
+        if not self.is_mps:
+            np.testing.assert_array_equal(x.numpy(), np.arange(3 * size))
+
     def test_array_implicit_device_selection(self):
         # test implicit device selection
         for device in ['cpu', 'cuda', 'mps']:
