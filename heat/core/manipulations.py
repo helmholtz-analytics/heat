@@ -9,9 +9,7 @@ import torch
 import warnings
 
 from typing import Any, Iterable, Type, List, Callable, Union, Tuple, Sequence, Optional, NamedTuple
-from typing import Any, Iterable, Type, List, Callable, Union, Tuple, Sequence, Optional, NamedTuple
 
-from .communication import MPI, Communication, MPI_SELF
 from .communication import MPI, Communication, MPI_SELF
 from .dndarray import DNDarray
 
