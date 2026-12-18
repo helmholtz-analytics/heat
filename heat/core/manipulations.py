@@ -25,7 +25,6 @@ from . import _operations
 
 __all__ = [
     "argsort",
-    "argsort",
     "balance",
     "broadcast_arrays",
     "broadcast_to",
