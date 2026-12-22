@@ -126,3 +126,55 @@ class TestKMedians(TestCase):
         kmedians.fit(data)
         self.assertIsInstance(kmedians.cluster_centers_, ht.DNDarray)
         self.assertEqual(kmedians.cluster_centers_.shape, (4, 3))
+
+    def test_fit_non_default_device(self):
+        if self.other_device == self.device:
+            self.skipTest("Requires a second device (CPU + GPU/MPS)")
+        if self.other_device.torch_device.startswith("mps") and self.comm.size > 1:
+            self.skipTest("Multi-rank MPI communication is not supported on MPS")
+
+        self.assertEqual(ht.get_device(), self.device)
+        centers_np = np.array([[-10.0, 0.0], [0.0, 10.0], [10.0, 0.0]], dtype=np.float32)
+        offsets = np.linspace(-0.2, 0.2, 15, dtype=np.float32)[:, None]
+        data_np = np.vstack([c + offsets for c in centers_np])
+        k = centers_np.shape[0]
+
+        for split in [None, 0]:
+            x = ht.array(data_np, dtype=ht.float32, split=split, device=self.other_device)
+            for init in ["kmedians++", "random"]:
+                kmedians = ht.cluster.KMedians(n_clusters=k, init=init, random_state=42)
+                kmedians.fit(x)
+
+                self.assertEqual(ht.get_device(), self.device)
+                self.assertEqual(kmedians.cluster_centers_.device, self.other_device)
+                self.assertEqual(
+                    kmedians.cluster_centers_.larray.device,
+                    torch.device(self.other_device.torch_device),
+                )
+                self.assertIsNone(kmedians.cluster_centers_.split)
+                self.assertEqual(kmedians.cluster_centers_.shape, (k, 2))
+                self.assertEqual(kmedians.cluster_centers_.lshape, (k, 2))
+
+                self.assertEqual(kmedians.labels_.device, self.other_device)
+                self.assertEqual(kmedians.labels_.split, split)
+                self.assertEqual(kmedians.labels_.lshape, (x.lshape[0], 1))
+
+                fitted_centers = kmedians.cluster_centers_.larray.cpu().numpy()
+                dists = np.sum(
+                    np.abs(data_np[:, None, :] - fitted_centers[None, :, :]), axis=2
+                )
+                expected_labels = np.argmin(dists, axis=1, keepdims=True)
+                self.assert_array_equal(kmedians.labels_, expected_labels)
+
+        # exercise empty-cluster failsafe allocation on non-default device
+        x = ht.array(data_np, dtype=ht.float32, split=0, device=self.other_device)
+        far_init = ht.array(
+            [[-10.0, 0.0], [10.0, 0.0], [1000.0, 1000.0]],
+            dtype=ht.float32,
+            device=self.other_device,
+        )
+        kmedians = ht.cluster.KMedians(n_clusters=3, init=far_init, max_iter=2, random_state=42)
+        kmedians.fit(x)
+        self.assertEqual(kmedians.cluster_centers_.device, self.other_device)
+        self.assertIsNone(kmedians.cluster_centers_.split)
+        self.assertEqual(kmedians.cluster_centers_.lshape, (3, 2))
