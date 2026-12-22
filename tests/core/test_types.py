@@ -427,6 +427,7 @@ class TestTypeConversion(TestCase):
             ht.result_type(np.array([1, 2, 3]), np.dtype("int32"), torch.tensor([1, 2, 3])),
             ht.int64,
         )
+        self.assertEqual(result_type(ht.float64, 1j), ht.complex128)
 
     def test_finfo(self):
         info32 = ht.finfo(ht.float32)
