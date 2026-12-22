@@ -173,8 +173,17 @@ class TestKMedians(TestCase):
             dtype=ht.float32,
             device=self.other_device,
         )
-        kmedians = ht.cluster.KMedians(n_clusters=3, init=far_init, max_iter=2, random_state=42)
+        kmedians = ht.cluster.KMedians(n_clusters=3, init=far_init, random_state=42)
         kmedians.fit(x)
         self.assertEqual(kmedians.cluster_centers_.device, self.other_device)
         self.assertIsNone(kmedians.cluster_centers_.split)
         self.assertEqual(kmedians.cluster_centers_.lshape, (3, 2))
+        self.assertEqual(kmedians.labels_.device, self.other_device)
+        self.assertEqual(kmedians.labels_.split, 0)
+        self.assertEqual(kmedians.labels_.lshape, (x.lshape[0], 1))
+        fallback_centers = kmedians.cluster_centers_.larray.cpu().numpy()
+        self.assertTrue(np.all(fallback_centers >= data_np.min(axis=0) - 1e-6))
+        self.assertTrue(np.all(fallback_centers <= data_np.max(axis=0) + 1e-6))
+        dists = np.sum(np.abs(data_np[:, None, :] - fallback_centers[None, :, :]), axis=2)
+        expected_labels = np.argmin(dists, axis=1, keepdims=True)
+        self.assert_array_equal(kmedians.labels_, expected_labels)

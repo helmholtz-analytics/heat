@@ -182,8 +182,17 @@ class TestKMeans(TestCase):
             dtype=ht.float32,
             device=self.other_device,
         )
-        kmedoid = ht.cluster.KMedoids(n_clusters=3, init=far_init, max_iter=2, random_state=42)
+        kmedoid = ht.cluster.KMedoids(n_clusters=3, init=far_init, random_state=42)
         kmedoid.fit(x)
         self.assertEqual(kmedoid.cluster_centers_.device, self.other_device)
         self.assertIsNone(kmedoid.cluster_centers_.split)
         self.assertEqual(kmedoid.cluster_centers_.lshape, (3, 2))
+        self.assertEqual(kmedoid.labels_.device, self.other_device)
+        self.assertEqual(kmedoid.labels_.split, 0)
+        self.assertEqual(kmedoid.labels_.lshape, (x.lshape[0], 1))
+        fallback_centers = kmedoid.cluster_centers_.larray.cpu().numpy()
+        for center in fallback_centers:
+            self.assertTrue(np.any(np.all(data_np == center, axis=1)))
+        dists = np.sum(np.abs(data_np[:, None, :] - fallback_centers[None, :, :]), axis=2)
+        expected_labels = np.argmin(dists, axis=1, keepdims=True)
+        self.assert_array_equal(kmedoid.labels_, expected_labels)
