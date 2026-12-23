@@ -525,7 +525,9 @@ class TestStatistics(TestCase):
                             self.assertEqual(ht_cov.lshape, (n_vars, n_vars))
                         else:
                             self.assertIn(ht_cov.split, (None, 0, 1))
-                            if ht_cov.split is not None:
+                            if ht_cov.split is None:
+                                self.assertEqual(ht_cov.lshape, ht_cov.shape)
+                            else:
                                 _, lshape, _ = ht_cov.comm.chunk(ht_cov.shape, ht_cov.split)
                                 self.assertEqual(ht_cov.lshape, lshape)
                         np.testing.assert_allclose(
