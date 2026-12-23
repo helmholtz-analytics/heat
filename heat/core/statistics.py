@@ -520,8 +520,9 @@ def cov(
     if m.ndim > 2:
         raise ValueError("m has more than 2 dimensions")
 
+    # a 1-D array is a single variable (one row of observations), independent of rowvar
     if m.ndim == 1:
-        m = m.expand_dims(1)
+        m = m.expand_dims(0)
     x = m.copy()
     if not rowvar and x.shape[0] != 1:
         x = x.T
@@ -540,7 +541,7 @@ def cov(
         if y.ndim > 2:
             raise ValueError("y has too many dimensions, max=2")
         if y.ndim == 1:
-            y = y.expand_dims(1)
+            y = y.expand_dims(0)
         if not y.is_balanced():
             raise RuntimeError("balance is required for cov(). use balance_() to balance y")
         if not rowvar and y.shape[0] != 1:
@@ -548,12 +549,20 @@ def cov(
 
         x = manipulations.concatenate((x, y), axis=0)
 
+    # integer and boolean data: compute in floating point, x is centered in place below
+    if not types.heat_type_is_inexact(x.dtype):
+        if x.dtype is types.int64 and not x.larray.is_mps:
+            x = x.astype(types.float64)
+        else:
+            x = x.astype(types.float32)
+
     avg = mean(x, axis=1)
     norm = x.shape[1] - ddof
     # find normalization:
     if norm <= 0:
         raise ValueError(f"ddof >= number of elements in m, {ddof} {m.gnumel}")
-    x -= avg.expand_dims(1)
+    # reshape instead of expand_dims: the mean of a single distributed row comes back 0-dimensional
+    x -= avg.reshape((x.shape[0], 1))
     c = linalg.dot(x, x.T)
     c /= norm
     return c
