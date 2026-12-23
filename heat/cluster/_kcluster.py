@@ -128,7 +128,9 @@ class _KCluster(ht.ClusteringMixin, ht.BaseEstimator):
 
         # initialize the centroids by randomly picking some of the points
         if self.init == "random":
-            idx = ht.random.randint(0, x.shape[0] - 1, size=(self.n_clusters,), split=None)
+            idx = ht.random.randint(
+                0, x.shape[0] - 1, size=(self.n_clusters,), split=None, device=x.device
+            )
             centroids = x[idx, :]
             self._cluster_centers = centroids if x.split == 1 else centroids.resplit(None)
 
@@ -147,7 +149,7 @@ class _KCluster(ht.ClusteringMixin, ht.BaseEstimator):
             # First, check along which axis the data is sliced
             if x.split is None or x.split == 0:
                 # Define a random integer serving as a label to pick the first centroid randomly
-                init_idx = ht.random.randint(0, x.shape[0] - 1).item()
+                init_idx = ht.random.randint(0, x.shape[0] - 1, device=x.device).item()
                 # Randomly select first centroid and organize it as a tensor, in order to use the function cdist later.
                 # This tensor will be filled continously in the proceeding of this function
                 # We assume that the centroids fit into the memory of a single GPU
@@ -198,7 +200,7 @@ class _KCluster(ht.ClusteringMixin, ht.BaseEstimator):
                 final_idx = ht.argmin(final_distance, axis=1)
                 # Introduce weights, i.e., the number of data points closest to each centroid
                 # (count how often the same index in final_idx occurs)
-                weights = ht.zeros(centroids.shape[0], split=centroids.split)
+                weights = ht.zeros(centroids.shape[0], split=centroids.split, device=x.device)
                 for i in range(centroids.shape[0]):
                     weights[i] = ht.sum(final_idx == i)
                 # Recluster the oversampled centroids using standard k-means ++ (here we use the
@@ -238,7 +240,7 @@ class _KCluster(ht.ClusteringMixin, ht.BaseEstimator):
                 ht.MPI_WORLD.Bcast(
                     reclustered_centroids, root=0
                 )  # by default it is broadcasted from process 0
-                reclustered_centroids = ht.array(reclustered_centroids, split=None)
+                reclustered_centroids = ht.array(reclustered_centroids, split=None, device=x.device)
                 # --> transform back to DNDarray
                 self._cluster_centers = reclustered_centroids
                 # --> final result for initialized cluster centers
@@ -319,7 +321,7 @@ class _KCluster(ht.ClusteringMixin, ht.BaseEstimator):
             # -->   probability distribution with oversampling factor
             #       output format: vector
             # Define a list of random, uniformly distributed probabilities
-            sample = ht.random.rand(x.shape[0], split=x.split)
+            sample = ht.random.rand(x.shape[0], split=x.split, device=x.device)
             idx = ht.where(sample <= prob)
             # -->   choose indices to sample the data according to prob
             #       output format: vector
