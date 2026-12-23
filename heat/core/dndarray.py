@@ -53,7 +53,7 @@ class DNDarray:
         self,
         array: torch.Tensor,
         gshape: tuple[int, ...],
-        dtype: datatype,
+        dtype: type[datatype],
         split: int | None,
         device: Device,
         comm: Communication,
@@ -111,7 +111,7 @@ class DNDarray:
         return self.__device
 
     @property
-    def dtype(self) -> datatype:
+    def dtype(self) -> type[datatype]:
         """
         The :class:`~heat.core.types.datatype` of the ``DNDarray``
         """
@@ -1283,8 +1283,10 @@ class DNDarray:
         self.__partitions_dict__ = None
 
         # early out for unchanged content
-        if self.comm.size == 1:
+        if self.comm.size == 1 and axis != self.split:
             self.__split = axis
+            self.__lshape_map = None
+            self.__counts_displs = None
         if axis == self.split:
             return self
 

@@ -1792,6 +1792,23 @@ class TestDNDarray(TestCase):
             with self.assertRaises(ValueError):
                 st.redistribute_(target_map=torch.zeros((2, 4)))
 
+    def test_resplit_single_rank_invalidates_counts(self):
+        """Changing axes on one rank refreshes the counts, even via an unsplit state."""
+        data = ht.array(np.arange(6).reshape((2, 3)), split=0, comm=ht.MPI_SELF)
+        self.assertEqual(data.counts_displs(), ((2,), (0,)))
+        for intermediate in (1, None):
+            data.resplit_(intermediate)
+            if intermediate is None:
+                with self.assertRaises(ValueError):
+                    data.counts_displs()
+            else:
+                self.assertEqual(data.counts_displs(), ((3,), (0,)))
+            data.resplit_(0)
+            self.assertEqual(data.counts_displs(), ((2,), (0,)))
+        self.assertEqual(data.split, 0)
+        self.assertEqual(data.lshape, (2, 3))
+        np.testing.assert_array_equal(data.numpy(), np.arange(6).reshape((2, 3)))
+
     def test_resplit(self):
         # MPS tests are always 1 process only
         if not self.is_mps:
