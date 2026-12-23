@@ -9,8 +9,10 @@ authors:
 # release highlights
   - family-names: Comito
     given-names: Claudia
+# 1.9  ########
   - family-names: Fischer
     given-names: Carola
+###############
   - family-names: Tarnawa
     given-names: Michael
   - family-names: Palazoglu
@@ -20,6 +22,12 @@ authors:
   - family-names: Gutiérrez Hermosillo Muriedas
     given-names: Juan Pedro
 # active contributors in alphabetic order
+# 1.9.1  ####
+  - family-names: Deshpande
+    given-names: Chaitanya
+  - family-names: Malik
+    given-names: Abdullah
+#############
   - family-names: Akdag
     given-names: Hakan
   - family-names: Hoppe
@@ -28,6 +36,7 @@ authors:
     given-names: Marc
   - family-names: Kämmerling
     given-names: Leon
+# 1.9  ########
   - family-names: Liesenfeld
     given-names: Matthias
   - family-names: Pederiva
@@ -36,6 +45,7 @@ authors:
     given-names: Sofya
   - family-names: Singh
     given-names: Raunak
+#############
 # historic core team
   - family-names: Coquelin
     given-names: Daniel
