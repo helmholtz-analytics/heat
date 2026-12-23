@@ -498,6 +498,46 @@ class TestStatistics(TestCase):
         with self.assertRaises(ValueError):
             ht.cov(htdata, ddof=10000)
 
+    def test_cov_1d_and_integer(self):
+        # a 1-D input is one variable for any rowvar (as in numpy), and integer/boolean data is
+        # computed in floating point
+        float_dtypes = [(ht.float32, np.float32)]
+        int_dtypes = [(ht.int32, np.int32, ht.float32)]
+        if not self.is_mps:
+            float_dtypes.append((ht.float64, np.float64))
+            int_dtypes.append((ht.int64, np.int64, ht.float64))
+        dtypes = [(dt, np_dt, dt) for dt, np_dt in float_dtypes] + int_dtypes
+        a = np.array([1, 2, 4, 7, 11, 3, 5, 0, 9, 6, 2])
+        b = np.array([2, 1, 7, 0, 3, 3, 9, 4, 4, 8, 1])
+        for dtype, np_dtype, res_dtype in dtypes:
+            for split in (None, 0):
+                x = ht.array(a.astype(np_dtype), split=split)
+                y = ht.array(b.astype(np_dtype), split=split)
+                for kwargs in ({}, {"rowvar": False}, {"bias": True}, {"ddof": 0}):
+                    for args, np_args in (((x,), (a,)), ((x, y), (a, b))):
+                        ht_cov = ht.cov(*args, **kwargs)
+                        np_cov = np.cov(*np_args, **kwargs)
+                        n_vars = len(args)
+                        self.assertEqual(ht_cov.shape, (n_vars, n_vars))
+                        self.assertEqual(ht_cov.dtype, res_dtype)
+                        if split is None:
+                            self.assertIsNone(ht_cov.split)
+                            self.assertEqual(ht_cov.lshape, (n_vars, n_vars))
+                        else:
+                            self.assertIn(ht_cov.split, (None, 0, 1))
+                            if ht_cov.split is not None:
+                                _, lshape, _ = ht_cov.comm.chunk(ht_cov.shape, ht_cov.split)
+                                self.assertEqual(ht_cov.lshape, lshape)
+                        np.testing.assert_allclose(
+                            ht_cov.numpy(), np_cov.reshape(n_vars, n_vars), rtol=1e-5
+                        )
+
+        # boolean data
+        m = np.array([[True, False, True, True], [False, False, True, False]])
+        ht_cov = ht.cov(ht.array(m))
+        self.assertTrue(ht.types.heat_type_is_realfloating(ht_cov.dtype))
+        np.testing.assert_allclose(ht_cov.numpy(), np.cov(m), rtol=1e-6)
+
     def test_digitize(self):
         x = ht.array([1.2, 10.0, 12.4, 15.5, 20.0])
         bins = ht.array([0, 5, 10, 15, 20])
