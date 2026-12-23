@@ -145,3 +145,49 @@ class TestKMeans(TestCase):
         kmeans.fit(data)
         self.assertIsInstance(kmeans.cluster_centers_, ht.DNDarray)
         self.assertEqual(kmeans.cluster_centers_.shape, (4, 3))
+
+    def test_fit_non_default_device(self):
+        if self.other_device == self.device:
+            self.skipTest("Requires a second device (CPU + GPU/MPS)")
+        if self.other_device.torch_device.startswith("mps") and self.comm.size > 1:
+            self.skipTest("Multi-rank MPI communication is not supported on MPS")
+
+        self.assertEqual(ht.get_device(), self.device)
+        centers_np = np.array([[-10.0, 0.0], [0.0, 10.0], [10.0, 0.0]], dtype=np.float32)
+        offsets = np.linspace(-0.2, 0.2, 15, dtype=np.float32)[:, None]
+        data_np = np.vstack([c + offsets for c in centers_np])
+        k = centers_np.shape[0]
+
+        for split in [None, 0]:
+            x = ht.array(data_np, dtype=ht.float32, split=split, device=self.other_device)
+            inits = ["kmeans++", "random"] if split is None else ["kmeans++", "random", "batchparallel"]
+            for init in inits:
+                kmeans = ht.cluster.KMeans(n_clusters=k, init=init, random_state=42)
+                kmeans.fit(x)
+
+                self.assertEqual(ht.get_device(), self.device)
+                self.assertEqual(kmeans.cluster_centers_.device, self.other_device)
+                self.assertEqual(
+                    kmeans.cluster_centers_.larray.device,
+                    torch.device(self.other_device.torch_device),
+                )
+                self.assertIsNone(kmeans.cluster_centers_.split)
+                self.assertEqual(kmeans.cluster_centers_.shape, (k, 2))
+                self.assertEqual(kmeans.cluster_centers_.lshape, (k, 2))
+
+                self.assertEqual(kmeans.labels_.device, self.other_device)
+                self.assertEqual(kmeans.labels_.split, split)
+                self.assertEqual(kmeans.labels_.lshape, (x.lshape[0], 1))
+
+                # verify labels match nearest fitted cluster center in NumPy
+                fitted_centers = kmeans.cluster_centers_.larray.cpu().numpy()
+                dists = np.linalg.norm(
+                    data_np[:, None, :] - fitted_centers[None, :, :], axis=2
+                )
+                expected_labels = np.argmin(dists, axis=1, keepdims=True)
+                self.assert_array_equal(kmeans.labels_, expected_labels)
+
+                if init == "kmeans++":
+                    sorted_fitted = fitted_centers[np.argsort(fitted_centers[:, 0])]
+                    sorted_expected = centers_np[np.argsort(centers_np[:, 0])]
+                    np.testing.assert_allclose(sorted_fitted, sorted_expected, atol=1e-4)

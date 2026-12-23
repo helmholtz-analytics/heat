@@ -73,19 +73,19 @@ class KMedoids(_KCluster):
             assigned_points = x * selection
             rows = (assigned_points.abs()).sum(axis=1) != 0
             local = assigned_points.larray[rows._DNDarray__array]
-            clean = ht.array(local, is_split=x.split)
+            clean = ht.array(local, is_split=x.split, device=x.device)
             clean.balance_()
             # failsafe in case no point is assigned to this cluster
             # draw a random datapoint to continue/restart
             if clean.shape[0] == 0:
                 _, displ, _ = x.comm.counts_displs_shape(shape=x.shape, axis=0)
-                sample = ht.random.randint(0, x.shape[0]).item()
+                sample = ht.random.randint(0, x.shape[0], device=x.device).item()
                 proc = 0
                 for p in range(x.comm.size):
                     if displ[p] > sample:
                         break
                     proc = p
-                xi = ht.zeros(x.shape[1], dtype=x.dtype)
+                xi = ht.zeros(x.shape[1], dtype=x.dtype, device=x.device, comm=x.comm)
                 if x.comm.rank == proc:
                     idx = sample - displ[proc]
                     xi = ht.array(x.larray[idx, :], device=x.device, comm=x.comm)
@@ -105,7 +105,7 @@ class KMedoids(_KCluster):
                     if displ[p] > idx:
                         break
                     proc = p
-                closest_point = ht.zeros(x.shape[1], dtype=x.dtype)
+                closest_point = ht.zeros(x.shape[1], dtype=x.dtype, device=x.device, comm=x.comm)
                 if x.comm.rank == proc:
                     lidx = idx - displ[proc]
                     closest_point = ht.array(x.larray[lidx, :], device=x.device, comm=x.comm)
