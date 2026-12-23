@@ -1,4 +1,6 @@
 import unittest
+import numpy as np
+import torch
 import heat as ht
 
 from pathlib import Path
@@ -137,3 +139,60 @@ class TestKMeans(TestCase):
             self.assertTrue(
                 ht.any(ht.sum(ht.abs(kmedoid.cluster_centers_[i, :] - data), axis=1) == 0)
             )
+
+    def test_fit_non_default_device(self):
+        if self.other_device == self.device:
+            self.skipTest("Requires a second device (CPU + GPU/MPS)")
+        if self.other_device.torch_device.startswith("mps") and self.comm.size > 1:
+            self.skipTest("Multi-rank MPI communication is not supported on MPS")
+
+        self.assertEqual(ht.get_device(), self.device)
+        centers_np = np.array([[-10.0, 0.0], [0.0, 10.0], [10.0, 0.0]], dtype=np.float32)
+        offsets = np.linspace(-0.2, 0.2, 15, dtype=np.float32)[:, None]
+        data_np = np.vstack([c + offsets for c in centers_np])
+        k = centers_np.shape[0]
+
+        x = ht.array(data_np, dtype=ht.float32, split=0, device=self.other_device)
+        for init in ["kmedoids++", "random"]:
+            kmedoid = ht.cluster.KMedoids(n_clusters=k, init=init, random_state=42)
+            kmedoid.fit(x)
+
+            self.assertEqual(ht.get_device(), self.device)
+            self.assertEqual(kmedoid.cluster_centers_.device, self.other_device)
+            self.assertEqual(
+                kmedoid.cluster_centers_.larray.device,
+                torch.device(self.other_device.torch_device),
+            )
+            self.assertIsNone(kmedoid.cluster_centers_.split)
+            self.assertEqual(kmedoid.cluster_centers_.shape, (k, 2))
+            self.assertEqual(kmedoid.cluster_centers_.lshape, (k, 2))
+
+            self.assertEqual(kmedoid.labels_.device, self.other_device)
+            self.assertEqual(kmedoid.labels_.split, 0)
+            self.assertEqual(kmedoid.labels_.lshape, (x.lshape[0], 1))
+
+            fitted_centers = kmedoid.cluster_centers_.larray.cpu().numpy()
+            dists = np.sum(np.abs(data_np[:, None, :] - fitted_centers[None, :, :]), axis=2)
+            expected_labels = np.argmin(dists, axis=1, keepdims=True)
+            self.assert_array_equal(kmedoid.labels_, expected_labels)
+
+        # exercise empty-cluster failsafe allocation on non-default device
+        far_init = ht.array(
+            [[-10.0, 0.0], [10.0, 0.0], [1000.0, 1000.0]],
+            dtype=ht.float32,
+            device=self.other_device,
+        )
+        kmedoid = ht.cluster.KMedoids(n_clusters=3, init=far_init, random_state=42)
+        kmedoid.fit(x)
+        self.assertEqual(kmedoid.cluster_centers_.device, self.other_device)
+        self.assertIsNone(kmedoid.cluster_centers_.split)
+        self.assertEqual(kmedoid.cluster_centers_.lshape, (3, 2))
+        self.assertEqual(kmedoid.labels_.device, self.other_device)
+        self.assertEqual(kmedoid.labels_.split, 0)
+        self.assertEqual(kmedoid.labels_.lshape, (x.lshape[0], 1))
+        fallback_centers = kmedoid.cluster_centers_.larray.cpu().numpy()
+        for center in fallback_centers:
+            self.assertTrue(np.any(np.all(data_np == center, axis=1)))
+        dists = np.sum(np.abs(data_np[:, None, :] - fallback_centers[None, :, :]), axis=2)
+        expected_labels = np.argmin(dists, axis=1, keepdims=True)
+        self.assert_array_equal(kmedoid.labels_, expected_labels)
