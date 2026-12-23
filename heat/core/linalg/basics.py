@@ -840,7 +840,7 @@ def matmul(a: DNDarray, b: DNDarray, allow_resplit: bool = False) -> DNDarray:
                 # broadcast chunks of b
                 if proc < comm.size:
                     if comm.rank == proc:
-                        b_chunks[proc] = b.larray.clone()
+                        b_chunks[proc] = b.larray.clone(memory_format=torch.contiguous_format)
                     else:
                         b_chunks[proc] = torch.empty(
                             (*batch_shape, lshape_map[proc, 1, -2], lshape_map[proc, 1, -1]),
@@ -870,7 +870,7 @@ def matmul(a: DNDarray, b: DNDarray, allow_resplit: bool = False) -> DNDarray:
                 # broadcast chunks of a
                 if proc < comm.size:
                     if comm.rank == proc:
-                        a_chunks[proc] = a.larray.clone()
+                        a_chunks[proc] = a.larray.clone(memory_format=torch.contiguous_format)
                     else:
                         a_chunks[proc] = torch.empty(
                             (*batch_shape, lshape_map[proc, 0, -2], lshape_map[proc, 0, -1]),
