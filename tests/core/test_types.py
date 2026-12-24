@@ -408,6 +408,7 @@ class TestTypeConversion(TestCase):
         self.assertEqual(ht.result_type(ht.uint8, ht.int8), ht.int16)
         self.assertEqual(ht.result_type("b", "f4"), ht.float32)
         self.assertEqual(ht.result_type("f2", "f4", ht.int8), ht.float32)
+        self.assertEqual(ht.result_type(ht.array(1, dtype=ht.int32), ht.array([1], dtype=ht.int8)), ht.int32)
         if not self.is_mps:
             self.assertEqual(ht.result_type(ht.array([1], dtype=ht.float64), "f4"), ht.float64)
             self.assertEqual(
@@ -426,6 +427,7 @@ class TestTypeConversion(TestCase):
             ht.result_type(np.array([1, 2, 3]), np.dtype("int32"), torch.tensor([1, 2, 3])),
             ht.int64,
         )
+        self.assertEqual(result_type(ht.float64, 1j), ht.complex128)
 
     def test_finfo(self):
         info32 = ht.finfo(ht.float32)
