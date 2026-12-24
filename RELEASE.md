@@ -70,7 +70,7 @@ In the following, we assume we are about to release Heat v1.5.0.
 
     e. Run the workflow.
 
-When the workflow is done, you should see two new pull requests. One targeting `main`, the other one targeting `stable`. Both should be created for the same branch, `pre-release/x.y.z`. The new branch should include changes with the new version number on `version.py`, and an up-to-date `CHANGELOG.md`. For now, **ignore the PR targeting `main`**. That PR should only be merged after the release has been merged to `stable`.
+When the workflow is done, you should see a new pull request targeting `stable`, created from the branch `pre-release/x.y.z`. The new branch should include changes with the new version number on `version.py`, and an up-to-date `CHANGELOG.md`. The PR targeting `main` is created automatically after the release, see step 12.
 
 2. Ensure that the changes to `version.py` and `CHANGELOG.md` are correct, if not, fix them.
 
@@ -80,8 +80,6 @@ When the workflow is done, you should see two new pull requests. One targeting `
 
 5. Once the changes are done:
   - Get a reviewers approval.
-  - ONLY MERGE THE PR FOR `stable`
-  - DO NOT DELETE THE BRANCH AFTERWARDS.
   - Wait for the tests to finish.
   - Squash and merge.
 
@@ -125,7 +123,12 @@ Go to the main repo page, and then to releases (right panel). There should be a 
   - Make sure the CHANGELOG.md got updated, if not, call @JuanPedroGHM.
   - Check our [Zenodo page](https://zenodo.org/doi/10.5281/zenodo.2531472) to make sure a DOI was created for the release.
 
-12. On branch `main`, we want to modify the version so that `minor` is increased by 1, and `extension` is "dev". We also want to merge any changes to the changelog, and overall make sure it is up to date with the latest release changes. That is what the second PR is for. In this example we want the version on `main` to be:`1.6.0-dev`. We go to the left over PR, and change the version number accordingly. Make sure to also fix any merge conflicts.
+12. Publishing the release creates the tag on `stable`, which triggers [the post-release workflow](https://github.com/helmholtz-analytics/heat/actions/workflows/post-release.yml). It opens a PR to `main` from the branch `post-release/x.y.z`, with `CHANGELOG.md`, `CITATION.cff` and `codemeta.json` taken from the tag, and the version updated:
+
+  - After a major or minor release, `minor` is increased by 1, `micro` is set to 0, and `extension` is "dev". In this example, the version on `main` will be `1.6.0-dev`.
+  - After a patch release, the version on `main` normally stays the same, because it is already ahead of the release. It is never lowered.
+
+  Review the PR and complete its checklist. The three files replace the ones on `main`, so make sure that nothing added only on `main` is lost.
 
 13. Get approval and merge. You're done! Except if you're a conda-forge maintainer, then see [conda-forge build](#conda-forge-build).
 
@@ -144,9 +147,9 @@ Go to the main repo page, and then to releases (right panel). There should be a 
   4. Change the title, if you want to give the release a special name.
   5. Run the workflow.
 
-When the workflow is done, you should see two new pull requests. One targeting `main`, the other one targeting `stable`. Both should be created for the same branch, `pre-release/x.y.z`. The new branch should include changes with the new version number on `version.py`, and an update `CHANGELOG.md`. For now, **ignore the PR targeting `main`**. That PR should only be merged after the release has been merged to `stable`.
+When the workflow is done, you should see a new pull request targeting `stable`, created from the branch `pre-release/x.y.z`. The new branch should include changes with the new version number on `version.py`, and an update `CHANGELOG.md`. The PR targeting `main` is created automatically after the release, see step 12 of the [Major or minor release section](#major-or-minor-release).
 
-3. Follow steps 2-14 from the [Major or minor release section](#major-or-minor-release).
+3. Follow steps 2-13 from the [Major or minor release section](#major-or-minor-release).
 
 
 ## conda-forge build

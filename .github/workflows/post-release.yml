@@ -1,0 +1,91 @@
+name: Post Heat Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  post-release:
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'helmholtz-analytics/heat' }}
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      # Tag and branch filters cannot be combined in the trigger
+      - name: Check that the tag is on stable
+        id: check-tag
+        run: |
+          if git merge-base --is-ancestor "$TAG" origin/stable; then
+            echo "on_stable=true" >> "$GITHUB_OUTPUT"
+          elif [ $? -eq 1 ]; then
+            echo "::notice::$TAG is not on stable, skipping the post-release PR"
+          else
+            exit 1
+          fi
+      - name: Update main and create PR
+        if: ${{ steps.check-tag.outputs.on_stable == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=${TAG#v}
+          PR_BRANCH="post-release/$VERSION"
+          git checkout -b "$PR_BRANCH"
+
+          git checkout "$TAG" -- CHANGELOG.md CITATION.cff codemeta.json
+
+          # The next dev version is a minor release ahead of the tag, but never lower than main
+          MAJOR=$(echo "$VERSION" | cut -d. -f1)
+          MINOR=$(($(echo "$VERSION" | cut -d. -f2) + 1))
+          NEXT="$MAJOR.$MINOR.0"
+          CURRENT=$(grep -oP '^(major|minor|micro): int = \K\d+' heat/core/version.py | paste -sd.)
+          HIGHEST=$(printf '%s\n' "$CURRENT" "$NEXT" | sort -V | tail -n 1)
+
+          if [ "$NEXT" != "$CURRENT" ] && [ "$NEXT" == "$HIGHEST" ]; then
+            sed -i "s/major: int = \([0-9]\+\)/major: int = $MAJOR/g" heat/core/version.py
+            sed -i "s/minor: int = \([0-9]\+\)/minor: int = $MINOR/g" heat/core/version.py
+            sed -i "s/micro: int = \([0-9]\+\)/micro: int = 0/g" heat/core/version.py
+            sed -i "s/extension: str = .*/extension: str = \"dev\"/g" heat/core/version.py
+          fi
+          MAIN_VERSION=$(python3 -c 'import runpy; print(runpy.run_path("heat/core/version.py")["__version__"])')
+
+          # Git configuration with anonymous user and email
+          git config --global user.email ""
+          git config --global user.name "Heat Release Bot"
+
+          git add heat/core/version.py
+          git commit -m "Update changelog, citation, codemeta, and version after the $VERSION release"
+          git push --set-upstream origin "$PR_BRANCH"
+
+          gh pr create \
+          --base main \
+          --head "$PR_BRANCH" \
+          --title "Heat $VERSION - Post-release" \
+          --body "Opened automatically after the tag \`$TAG\` was pushed to \`stable\`.
+
+          \`CHANGELOG.md\`, \`CITATION.cff\` and \`codemeta.json\` are taken from the tag. With this PR, the version on \`main\` is \`$MAIN_VERSION\`.
+
+          The three files replace the versions on \`main\`. Check that nothing added only on \`main\` (e.g. new authors in \`CITATION.cff\`) is lost.
+
+          TODO:
+          - [ ] Check that \`version.py\` reflects the dev version.
+          - [ ] Ensure the Citation file is up to date.
+          - [ ] Ensure the Changelog is up to date.
+          - [ ] Test and merge conda-forge build (PR is usually created within a few hours of the PyPI release)
+          - [ ] Update docker image and related documentation (see #1716)
+          - [ ] Update spack recipe
+          - [ ] Update easybuild recipe" \
+          --label "post-release"

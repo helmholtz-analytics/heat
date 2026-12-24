@@ -118,32 +118,12 @@ jobs:
           --head ${{ env.PR_BRANCH }} \
           --title "Heat ${{ env.VERSION }} - Release" \
           --body "Pre-release branch for Heat ${{ env.VERSION }}.
-          Any release work should be done on this branch, and then merged into `stable` and `main`, following git-flow guidelines.
+          Any release work should be done on this branch, and then merged into \`stable\` only. The PR to \`main\` is opened automatically by the post-release workflow once the release tag is pushed.
 
           TODO:
           - [x] Update version.py
           - [x] Update codemeta.json
-          - [ ] Run `python scripts/numpy_coverage_tables.py` and commit the updated `coverage_tables.md`.
-          - [ ] Ensure Citation file `CITATION.cff` is up to date.
-          - [ ] Ensure the Changelog is up to date.
-
-          DO NOT DELETE BRANCH AFTER MERGING!" \
+          - [ ] Run \`python scripts/numpy_coverage_tables.py\` and commit the updated \`coverage_tables.md\`.
+          - [ ] Ensure Citation file \`CITATION.cff\` is up to date.
+          - [ ] Ensure the Changelog is up to date." \
           --label "pre-release"
-
-          # Create PR for main
-          gh pr create --base main \
-          --head ${{ env.PR_BRANCH }} \
-          --title "Heat ${{ env.VERSION }} - Main" \
-          --draft \
-          --body "Copy of latest pre-release PR targeting release.
-          DO NOT CHANGE ANYTHING UNTIL `Heat ${{ env.VERSION }} - Release` HAS BEEN MERGED.
-
-          TODO:
-          - [ ] Make sure version.py is updated to reflect the dev version.
-          - [ ] Ensure Citation file is up to date.
-          - [ ] Ensure the Changelog is up to date.
-          - [ ] Test and merge conda-forge build (PR is usually created within a few hours of PyPi release)
-          - [ ] Update docker image and related documentation (see #1716 )
-          - [ ] Update spack recipe
-          - [ ] Update easybuild recipe" \
-          --label "post-release"
