@@ -842,20 +842,29 @@ def cumulative_prod(
             )
         axis = 0
 
+    if dtype is None and (x.dtype is types.bool or types.heat_type_is_exact(x.dtype)):
+        dtype = types.int64
+
     result = _operations.__cum_op(x, torch.cumprod, MPI.PROD, torch.mul, 1, axis, dtype)
     if not include_initial:
         return result
 
-    initial_shape = list(result.shape)
-    initial_shape[axis] = 1
-    initial = factories.ones(
-        initial_shape,
+    axis = axis % x.ndim
+    local = result.larray
+    if result.split != axis or result.comm.rank == 0:
+        shape = list(local.shape)
+        shape[axis] = 1
+        ones = torch.ones(shape, dtype=local.dtype, device=local.device)
+        local = torch.cat((ones, local), dim=axis)
+
+    return factories.array(
+        local,
         dtype=result.dtype,
-        split=result.split,
+        copy=False,
+        is_split=result.split,
         device=result.device,
         comm=result.comm,
     )
-    return manipulations.concatenate((initial, result), axis=axis)
 
 
 def cumprod_(t: DNDarray, axis: int) -> DNDarray:
