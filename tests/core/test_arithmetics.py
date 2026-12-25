@@ -1205,6 +1205,96 @@ class TestArithmetics(TestCase):
         with self.assertRaises(ValueError):
             ht.cumprod(ht.ones((2, 2)), 2)
 
+    def test_cumulative_prod(self):
+        rng = np.random.default_rng(2503)
+        dtypes = {
+            ht.bool: np.bool_,
+            ht.uint8: np.uint8,
+            ht.int8: np.int8,
+            ht.int16: np.int16,
+            ht.int32: np.int32,
+            ht.int64: np.int64,
+            ht.float16: np.float16,
+            ht.float32: np.float32,
+            ht.float64: np.float64,
+            ht.complex64: np.complex64,
+            ht.complex128: np.complex128,
+        }
+
+        def random_data(shape, np_dtype):
+            if np_dtype is np.bool_:
+                return rng.random(shape) < 0.8
+            if np.issubdtype(np_dtype, np.unsignedinteger):
+                return rng.integers(1, 3, size=shape).astype(np_dtype)
+            if np.issubdtype(np_dtype, np.integer):
+                return rng.choice([-2, -1, 1, 2], size=shape).astype(np_dtype)
+            if np.issubdtype(np_dtype, np.complexfloating):
+                return (
+                    rng.uniform(0.5, 1.5, size=shape) + 1j * rng.uniform(-0.5, 0.5, size=shape)
+                ).astype(np_dtype)
+            return rng.uniform(0.5, 1.5, size=shape).astype(np_dtype)
+
+        def check(x, np_x, axis, include_initial, dtype=None, np_dtype=None):
+            result = ht.cumulative_prod(x, axis=axis, dtype=dtype, include_initial=include_initial)
+            expected = np.cumulative_prod(
+                np_x, axis=axis, dtype=np_dtype, include_initial=include_initial
+            )
+            expected_dtype = (
+                ht.int64
+                if expected.dtype == np.uint64
+                else ht.types.canonical_heat_type(expected.dtype)
+            )
+            self.assertEqual(result.dtype, expected_dtype)
+            self.assertEqual(result.split, x.split)
+            self.assertEqual(result.shape, expected.shape)
+            if result.split is not None:
+                lshape_map = result.lshape_map
+                self.assertEqual(lshape_map[result.comm.rank].tolist(), list(result.lshape))
+                self.assertEqual(
+                    lshape_map[:, result.split].sum().item(), expected.shape[result.split]
+                )
+            else:
+                self.assertEqual(result.lshape, expected.shape)
+            tol = 1e-2 if result.dtype is ht.float16 else 1e-5
+            self.assert_array_equal(result, expected, rtol=tol)
+
+        for shape in [(7,), (5, 4), (4, 2, 5)]:
+            axes = [None, 0] if len(shape) == 1 else range(len(shape))
+            for ht_dtype, np_dtype in dtypes.items():
+                np_x = random_data(shape, np_dtype)
+                for split in [None] + list(range(len(shape))):
+                    x = ht.array(np_x, split=split)
+                    for axis in axes:
+                        if ht_dtype is ht.float16 and split == (0 if axis is None else axis):
+                            continue
+                        for include_initial in [False, True]:
+                            with self.subTest(
+                                shape=shape,
+                                dtype=ht_dtype,
+                                split=split,
+                                axis=axis,
+                                include_initial=include_initial,
+                            ):
+                                check(x, np_x, axis, include_initial)
+
+        np_x = random_data((4, 2, 5), np.int32)
+        for split in [None, 0, 1, 2]:
+            x = ht.array(np_x, split=split)
+            for include_initial in [False, True]:
+                check(x, np_x, -1, include_initial)
+                check(x, np_x, -3, include_initial)
+                check(x, np_x, 1, include_initial, ht.float64, np.float64)
+                check(x, np_x, 0, include_initial, ht.int16, np.int16)
+
+        with self.assertRaises(ValueError):
+            ht.cumulative_prod(ht.ones((2, 2)))
+        with self.assertRaises(ValueError):
+            ht.cumulative_prod(ht.ones((2, 2)), axis=2)
+        with self.assertRaises(TypeError):
+            ht.cumulative_prod(ht.ones((2, 2)), axis="1")
+        with self.assertRaises(TypeError):
+            ht.cumulative_prod([2, 3, 4])
+
     def test_cumprod_(self):
         # Copies of class variables for the in-place operations
         a_scalar = self.a_scalar

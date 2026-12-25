@@ -40,6 +40,7 @@ __all__ = [
     "cumprod",
     "cumproduct",
     "cumsum",
+    "cumulative_prod",
     "diff",
     "div",
     "divide",
@@ -781,6 +782,89 @@ def cumprod(a: DNDarray, axis: int, dtype: datatype = None, out=None) -> DNDarra
 # Alias support
 cumproduct = cumprod
 """Alias for :py:func:`cumprod`"""
+
+
+def cumulative_prod(
+    x: DNDarray,
+    /,
+    *,
+    axis: Optional[int] = None,
+    dtype: Optional[datatype] = None,
+    include_initial: bool = False,
+) -> DNDarray:
+    """
+    Calculate the cumulative product of elements along a given axis. Array API compatible
+    version of :func:`cumprod`.
+
+    Parameters
+    ----------
+    x : DNDarray
+        Input array.
+    axis : int, optional
+        Axis along which the cumulative product is computed. If ``x`` is one-dimensional,
+        ``axis`` may be omitted; for arrays with more than one dimension it is required.
+    dtype : datatype, optional
+        Type of the returned array, as well as of the accumulator in which the elements are
+        multiplied. If ``dtype`` is not specified, it defaults to the datatype of ``x``, unless
+        ``x`` has an integer dtype with a precision less than that of the default platform
+        integer. In that case, the default platform integer is used instead.
+    include_initial : bool, optional
+        Whether to include the initial value (the multiplicative identity, one) as the first
+        element along ``axis``. If ``True``, the returned array has one more element along
+        ``axis`` than ``x``. Default: ``False``.
+
+    Raises
+    ------
+    ValueError
+        If ``axis`` is ``None`` and ``x`` has more than one dimension.
+
+    See Also
+    --------
+    :func:`cumprod`
+        NumPy-style cumulative product.
+
+    Examples
+    --------
+    >>> a = ht.full((3, 3), 2)
+    >>> ht.cumulative_prod(a, axis=0)
+    DNDarray([[2., 2., 2.],
+              [4., 4., 4.],
+              [8., 8., 8.]], dtype=ht.float32, device=cpu:0, split=None)
+    >>> ht.cumulative_prod(ht.array([2, 3, 4]), include_initial=True)
+    DNDarray([ 1,  2,  6, 24], dtype=ht.int64, device=cpu:0, split=None)
+    """
+    sanitation.sanitize_in(x)
+    if axis is None:
+        if x.ndim != 1:
+            raise ValueError(
+                "axis must be specified for arrays with more than one dimension, "
+                f"got an array of {x.ndim} dimensions"
+            )
+        axis = 0
+
+    if dtype is None and (x.dtype is types.bool or types.heat_type_is_exact(x.dtype)):
+        dtype = types.int64
+
+    result = _operations.__cum_op(x, torch.cumprod, MPI.PROD, torch.mul, 1, axis, dtype)
+    if not include_initial:
+        return result
+
+    axis = axis % x.ndim
+    local = result.larray
+    if result.split != axis or result.comm.rank == 0:
+        shape = list(local.shape)
+        shape[axis] = 1
+        ones = torch.ones(shape, dtype=local.dtype, device=local.device)
+        local = torch.cat((ones, local), dim=axis)
+
+    return factories.array(
+        local,
+        dtype=result.dtype,
+        copy=False,
+        is_split=result.split,
+        device=result.device,
+        comm=result.comm,
+    )
 
 
 def cumprod_(t: DNDarray, axis: int) -> DNDarray:
