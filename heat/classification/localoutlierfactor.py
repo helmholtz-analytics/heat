@@ -4,7 +4,7 @@ import warnings
 import heat as ht
 import torch
 from heat.core.dndarray import DNDarray
-from heat.spatial.distance import METRIC_MAP, cdist_small
+from heat.spatial.distance import METRIC_MAP, _sanitize_cdist_small_input, cdist_small
 
 __all__ = ["LocalOutlierFactor"]
 
@@ -63,6 +63,21 @@ class LocalOutlierFactor:
     idx_n_neighbors : DNDarray
         Indices of nearest neighbors for each sample in the data set.
 
+    Notes
+    -----
+    - The data is processed with :func:`heat.spatial.distance.cdist_small`, so the same restrictions apply:
+      only ``split=None`` and ``split=0`` are supported, other splits raise a ``NotImplementedError``.
+    - Supported datatypes are those of :func:`heat.spatial.distance.cdist_small`: ``int64`` and ``float64`` data
+      is promoted to ``float64``, all other real data (integers, booleans, ``float32``) to ``float32``, and
+      ``lof_scores`` has that datatype. Complex data raises a ``NotImplementedError``.
+    - Distributed data that is not balanced along axis 0 is balanced on a copy (with a ``UserWarning``) to avoid
+      deadlocks. Hence ``lof_scores``, ``anomaly`` and ``idx_n_neighbors`` are balanced along axis 0 and may be
+      distributed differently than the input. This may change in the future.
+
+    See Also
+    --------
+    :func:`heat.spatial.distance.cdist_small`
+
     References
     ----------
     [1] Breunig, M. M., Kriegel, H. P., Ng, R. T., & Sander, J. (2000). LOF: identifying density-based local outliers.
@@ -98,12 +113,63 @@ class LocalOutlierFactor:
         Parameters
         ----------
         X : DNDarray
-            Data points.
+            Data points of shape ``(n_samples, n_features)``, with ``split=None`` or ``split=0``.
+
+        Raises
+        ------
+        ValueError
+            If ``X`` is not a 2D DNDarray, has at most 10 samples, or fewer samples than ``top_n``.
+        NotImplementedError
+            If the split or the datatype of ``X`` is not supported by
+            :func:`heat.spatial.distance.cdist_small`.
+
+        Warns
+        -----
+        UserWarning
+            If ``X`` is distributed, but not balanced. A balanced copy of ``X`` is used instead.
         """
+        X = self._sanitize_data(X)
         # Compute the LOF for each sample in X
         self._local_outlier_factor(X)
         # Classifying the data points as outliers or inliers
         self._binary_classifier()
+
+    def _sanitize_data(self, X: DNDarray) -> DNDarray:
+        """
+        Check the data passed to :func:`fit` and balance it if needed.
+
+        Parameters
+        ----------
+        X : DNDarray
+            Data points of shape ``(n_samples, n_features)``.
+
+        Returns
+        -------
+        X : DNDarray
+            ``X`` itself, or a balanced copy of ``X`` if it is distributed and not balanced.
+        """
+        _sanitize_cdist_small_input(X, X)
+        n_samples = X.shape[0]
+
+        # [1] suggests a minimum of 10 neighbors
+        if n_samples <= 10:
+            raise ValueError(
+                f"The data set is too small for a reasonable LOF evaluation. The number of samples should be larger than 10, but was {n_samples}."
+            )
+        if self.binary_decision == "top_n" and self.top_n > n_samples:
+            raise ValueError(
+                f"top_n ({self.top_n}) cannot be larger than the number of samples ({n_samples})."
+            )
+
+        # cdist_small assumes balanced data, unbalanced data can deadlock it
+        if X.is_distributed() and not X.is_balanced(force_check=True):
+            warnings.warn(
+                "X is not balanced across processes. LocalOutlierFactor balances a copy of X to avoid "
+                "deadlocks; call X.balance_() beforehand to avoid the extra copy.",
+                UserWarning,
+            )
+            X = X.balance(copy=True)
+        return X
 
     def _local_outlier_factor(self, X: DNDarray):
         """
@@ -123,12 +189,6 @@ class LocalOutlierFactor:
             self.n_neighbors_ = length - 1  # length of data is n_neighbors + the point itself
         else:
             self.n_neighbors_ = self.n_neighbors
-
-        # [1] suggests a minimum of 10 neighbors
-        if length <= 10:
-            raise ValueError(
-                f"The data set is too small for a reasonable LOF evaluation. The number of samples should be larger than 10, but was {X.shape[0]}."
-            )
 
         # Compute the distance matrix for the n_neighbors nearest neighbors of each point and the corresponding indices
         # (only these are needed for the LOF computation).
@@ -259,7 +319,9 @@ class LocalOutlierFactor:
         Check if the input parameters are valid and raise warnings or exceptions.
         """
         # check number of neighbors, [1] suggests n_neighbors >= 10
-        if self.n_neighbors < 1 or not isinstance(self.n_neighbors, int):
+        if not isinstance(self.n_neighbors, int):
+            raise TypeError(f"n_neighbors must be an integer, but was {type(self.n_neighbors)}.")
+        if self.n_neighbors < 1:
             raise ValueError(
                 f"n_neighbors must be an integer greater than or equal to 1, but was {self.n_neighbors}."
             )
@@ -286,6 +348,8 @@ class LocalOutlierFactor:
                 raise ValueError(
                     "For binary decision='top_n', the parameter 'top_n' has to be specified."
                 )
+            if not isinstance(self.top_n, int):
+                raise TypeError(f"top_n must be an integer, but was {type(self.top_n)}.")
             if self.top_n < 1:
                 raise ValueError("The number of top outliers should be greater than one.")
 
@@ -297,6 +361,11 @@ class LocalOutlierFactor:
                     "You are specifying the parameter top_n, although binary_decision is set to 'threshold'. The value of top_n will be ignored.",
                     UserWarning,
                 )
+
+        if not isinstance(self.chunks, int):
+            raise TypeError(f"chunks must be an integer, but was {type(self.chunks)}.")
+        if self.chunks < 1:
+            raise ValueError(f"chunks must be greater than or equal to 1, but was {self.chunks}.")
 
         # check for valid metric
         if not (callable(self.metric) or self.metric in METRIC_MAP):
