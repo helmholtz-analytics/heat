@@ -1028,10 +1028,10 @@ def mean(x: DNDarray, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> DND
             )
         else:
             # if x is distributed and no axis is given: return mean of the whole set
-            mu_in = torch.mean(x.larray)
-            if torch.isnan(mu_in):
-                mu_in = 0.0
             n = x.lnumel
+            # an empty local tensor has no contribution (torch.mean would return NaN); NaNs in the
+            # data itself must propagate to the result
+            mu_in = torch.mean(x.larray) if n > 0 else 0.0
             mu_tot = factories.zeros((x.comm.size, 2), dtype=acc_dtype, device=x.device)
             mu_proc = factories.zeros((x.comm.size, 2), dtype=acc_dtype, device=x.device)
             mu_proc[x.comm.rank] = mu_in, float(n)
@@ -2232,29 +2232,31 @@ def var(
         return var_tot[0, 0, :][0] if var_tot[0, 0, :].size == 1 else var_tot[0, 0, :]
 
     # ----------------------------------------------------------------------------------------------
+    # sanitize dtype
+    if types.heat_type_is_exact(x.dtype):
+        if x.dtype is types.int64 and not x.larray.is_mps:
+            x = x.astype(types.float64)
+        else:
+            x = x.astype(types.float32)
+    # compute in (at least) float32, but do not downcast float64 (or complex) input
+    acc_dtype = types.canonical_heat_type(torch.promote_types(x.larray.dtype, torch.float32))
+
     if axis is None:  # no axis given
         if not x.is_distributed():  # not distributed (full tensor on one node)
-            # compute in (at least) float32, but do not downcast float64 input
-            ret = torch.var(
-                x.larray.to(torch.promote_types(x.larray.dtype, torch.float32)),
-                correction=correction,
-            )
+            ret = torch.var(x.larray.to(acc_dtype.torch_type()), correction=correction)
             return DNDarray(
                 ret, tuple(ret.shape), types.heat_type_of(ret), None, x.device, x.comm, True
             )
 
         else:  # case for full matrix calculation (axis is None)
-            mu_in = torch.mean(x.larray)
-            var_in = torch.var(x.larray, correction=correction)
-            # Nan is returned when local tensor is empty
-            if torch.isnan(var_in):
-                var_in = 0.0
-            if torch.isnan(mu_in):
-                mu_in = 0.0
-
             n = x.lnumel
-            var_tot = factories.zeros((x.comm.size, 3), dtype=x.dtype, device=x.device)
-            var_proc = factories.zeros((x.comm.size, 3), dtype=x.dtype, device=x.device)
+            # torch returns NaN for an empty local tensor (and for the corrected variance of a
+            # single element), although these carry no information about the spread. Only replace
+            # those, NaNs in the data itself must propagate to the result (via the mean).
+            mu_in = torch.mean(x.larray) if n > 0 else 0.0
+            var_in = torch.var(x.larray, correction=correction) if n > int(correction) else 0.0
+            var_tot = factories.zeros((x.comm.size, 3), dtype=acc_dtype, device=x.device)
+            var_proc = factories.zeros((x.comm.size, 3), dtype=acc_dtype, device=x.device)
             var_proc[x.comm.rank] = var_in, mu_in, float(n)
             x.comm.Allreduce(var_proc, var_tot, MPI.SUM)
 
