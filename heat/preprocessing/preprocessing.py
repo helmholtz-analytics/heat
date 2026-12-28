@@ -46,6 +46,13 @@ def _tol_wrt_dtype(inputdata):
         return 1e-14
 
 
+# auxiliary function that marks the entries of a scale (std, range, norm, ...) that are almost zero w.r.t. ``tol``.
+# The check is done per element, so a NaN entry elsewhere does not hide an almost-zero entry (as a global
+# ``min()`` would), and NaN entries are never marked (NaN < tol is False), so they stay NaN.
+def _almost_zero(scale, tol):
+    return ht.abs(scale) < tol
+
+
 class StandardScaler(ht.TransformMixin, ht.BaseEstimator):
     """Standardization of features to mean 0 and variance 1 by affine linear transformation; similar to `sklearn.preprocessing.StandardScaler`.
     The data set to be scaled must be stored as 2D-`DNDarray` of shape (n_datapoints, n_features).
@@ -105,10 +112,9 @@ class StandardScaler(ht.TransformMixin, ht.BaseEstimator):
         # check if var_ is below machine precision for some features, set scaling factor to 1 for these features if so and print warning
         self.scale_ = self.var_
         tol = _tol_wrt_dtype(X)
-        if self.scale_.min() < tol:
-            self.scale_ = ht.where(
-                ht.abs(self.scale_) >= tol, self.scale_, ht.ones_like(self.scale_)
-            )
+        small = _almost_zero(self.scale_, tol)
+        if small.any():
+            self.scale_ = ht.where(small, 1.0, self.scale_)
             print(
                 "At least one of the features is almost constant (w.r.t. machine precision) and will not be scaled for this reason."
             )
@@ -229,10 +235,9 @@ class MinMaxScaler(ht.TransformMixin, ht.BaseEstimator):
         # if data_range is below machine precision for a feature, set scaling factor to 1 for this feature
         tol = _tol_wrt_dtype(X)
         self.scale_ = self.data_range_ / (self.feature_range[1] - self.feature_range[0])
-        if ht.abs(self.data_range_).min() < tol:
-            self.scale_ = ht.where(
-                ht.abs(self.data_range_) >= tol, self.scale_, ht.ones_like(self.data_range_)
-            )
+        small = _almost_zero(self.data_range_, tol)
+        if small.any():
+            self.scale_ = ht.where(small, 1.0, self.scale_)
             print(
                 "At least one of the features is almost constant (w.r.t. machine precision) and will not be scaled for this reason."
             )
@@ -341,8 +346,9 @@ class Normalizer(ht.TransformMixin, ht.BaseEstimator):
 
         # if norm of data point is close to zero (w.r.t. machine precision), do not scale this data point
         tol = _tol_wrt_dtype(X)
-        if X_norms.min() < tol:
-            X_norms = ht.where(X_norms >= tol, X_norms, ht.ones_like(X_norms))
+        small = _almost_zero(X_norms, tol)
+        if small.any():
+            X_norms = ht.where(small, 1.0, X_norms)
             print(
                 "At least one of the data points has almost zero norm (w.r.t. machine precision) and will not be scaled for this reason."
             )
@@ -396,8 +402,9 @@ class MaxAbsScaler(ht.TransformMixin, ht.BaseEstimator):
         # if max abs is close to machine precision for some feature, do not scale this feature
         tol = _tol_wrt_dtype(X)
         self.scale_ = self.max_abs_
-        if self.scale_.min() < tol:
-            self.scale_ = ht.where(self.scale_ >= tol, self.scale_, ht.ones_like(self.scale_))
+        small = _almost_zero(self.scale_, tol)
+        if small.any():
+            self.scale_ = ht.where(small, 1.0, self.scale_)
             print(
                 "At least one of the features is almost constant zero (w.r.t. machine precision) and will not be scaled for this reason."
             )
@@ -562,10 +569,9 @@ class RobustScaler(ht.TransformMixin, ht.BaseEstimator):
             # if length of iqr is close to zero, do not scale this feature
             self.scale_ = self.iqr_
             tol = _tol_wrt_dtype(X)
-            if ht.abs(self.scale_).min() < tol:
-                self.scale_ = ht.where(
-                    ht.abs(self.scale_) >= tol, self.scale_, ht.ones_like(self.scale_)
-                )
+            small = _almost_zero(self.scale_, tol)
+            if small.any():
+                self.scale_ = ht.where(small, 1.0, self.scale_)
                 print(
                     "At least one of the features is almost constant (w.r.t. machine precision) and will not be scaled for this reason."
                 )
